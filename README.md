@@ -6,7 +6,8 @@ over USB. Based on [MIDI Muppet HX](https://github.com/mattzzw/midi_muppet_hx_2b
 
 **[Open the web editor](https://jonsolberg.github.io/midi_muppet_max/)** ·
 **[Download the Android app](https://github.com/jonsolberg/midi_muppet_max/releases/latest/download/MidiMuppetMax.apk)** ·
-[all releases](https://github.com/jonsolberg/midi_muppet_max/releases)
+[all releases](https://github.com/jonsolberg/midi_muppet_max/releases) ·
+**[Build and user manual (PDF)](docs/MIDI-Muppet-Max-manual.pdf)**
 
 Install the firmware, choose what every switch does and save it to the pedal – in the browser, or in the Android
 app with a USB OTG cable. No Arduino IDE needed. To install the APK, allow your browser or file manager to
@@ -81,6 +82,18 @@ The commands follow each maker's official MIDI documentation:
 
 BOSS 200-series pedals and the RC-500 need both 0 and 127 for a switch, which is what the held commands send.
 
+Good editors for creating and organising the presets on each pedal:
+
+| Pedal | Editor |
+|---|---|
+| Strymon Iridium | [Iridium Control](https://github.com/jonsolberg/strymoniridiumcontrol) – Android app and web editor with a preset library |
+| Wampler Terraform | [Terraform Control](https://github.com/jonsolberg/wamplerterraformcontrol) – Android app and web editor with a preset library |
+| Line 6 HX Stomp | [HX Stomp Control](https://github.com/jonsolberg/hxstompcontrol) – Android app and web editor (early test version) |
+| BOSS RC-500 | [RC-500 Editor](https://github.com/jonsolberg/rc500editor) – web editor and Android app, also the easiest way to set up the ASSIGNs above |
+| Strymon TimeLine | [Strymon Nixie](https://www.strymon.net/support/nixie-2/) – Strymon's own preset editor and librarian |
+| BOSS MD-200 | Set up on the pedal itself, in its own menu |
+| Musicom Lab EFX-LE | [EFX-LE Editor](https://github.com/jonsolberg/efx-le-loop-swither-editor) – not in the pedal list, but recalls its presets with Program Change as *Any MIDI device* |
+
 A switch without a long press reacts as soon as you step on it. With a long press, the short press is sent
 when you lift your foot. The long press time and the MIDI channel are settings too, and each command can use
 its own channel.
@@ -140,6 +153,64 @@ Same build as the original MIDI Muppet HX, with two extra foot switches:
 
 The switches use the Arduino's internal pull-ups, so they need no resistors. For a 3.3V Arduino, see the
 resistor values in the [original build guide](https://github.com/mattzzw/midi_muppet_hx_2btn#building-midi-muppet-hx).
+
+### Build guide
+
+The [build and user manual (PDF)](docs/MIDI-Muppet-Max-manual.pdf) has all of this on A4, with an actual-size drilling
+template and a chapter on connecting the pedal to each supported pedal.
+
+#### Parts
+
+| Qty | Part | Notes |
+|---|---|---|
+| 1 | Arduino Nano or Pro Mini | ATmega168 or ATmega328P, 5 V or 3.3 V. A Nano has USB on board; a Pro Mini also needs a USB–serial adapter with DTR |
+| 1 | Enclosure | Hammond 1590B (about 112 × 60 × 31 mm) or similar |
+| 4 | Momentary foot switches | Normally open (soft touch), not latching |
+| 1 | Bicolor LED, red/green, 3 legs | Common cathode or common anode, with a bezel |
+| 1 | 5-pin DIN socket, female, panel mount | MIDI OUT |
+| 1 | 2.1 mm DC socket, panel mount | For a centre-negative 9 V pedal supply |
+| 4 | 220 Ω resistors | On a 3.3 V board use 10 Ω (MIDI pin 5) and 33 Ω (MIDI pin 4) for MIDI |
+
+#### Schematic
+
+<img src="images/schematic.png" alt="Schematic: four foot switches from D2, D3, D6 and D8 to ground, bicolor LED on D4 and D5 through 220 ohm, MIDI socket pin 4 from 5V and pin 5 from TX through 220 ohm, 9 V jack sleeve to VIN and centre pin to GND, sockets drawn from the solder side" width="760">
+
+The MIDI socket and the DC jack are drawn as you see them from the solder side. On the MIDI socket (notch to the
+right) the pins go 3, 5, 2, 4, 1 round from the notch, and most sockets have the numbers moulded beside the lugs. Pin 2
+(shield) is optional; the original leaves it open. Pedal power supplies are centre negative: the centre-pin lug goes to
+GND, the sleeve lug to VIN (RAW on a Pro Mini). Jacks differ, so find the lugs on yours with a multimeter.
+
+#### Drilling
+
+<img src="images/drilling.png" alt="Drilling template: four 12 mm switch holes 13 and 47 mm from the left edge, 20 and 95 mm from the jack end, an 8 mm LED hole in the middle; power and MIDI sockets on the jack end" width="520">
+
+The layout of the pedal in the photos, for a 1590B box. Print page 6 of the manual for an actual-size template, and check
+the hole sizes against your own parts. The editor's picture assumes switch 4 and 3 at the jack end and 2 and 1 nearest
+you, but you can move any switch in the editor (*Place on the pedal*).
+
+#### Step by step
+
+1. **Drill.** Tape on the template, centre-punch, drill pilot holes, open them up with a step bit and deburr.
+2. **Mount** the foot switches, the LED bezel, the MIDI socket and the power socket.
+3. **Prepare the Arduino.** On a Pro Mini, solder the programming header (GND, VCC, RX, TX, DTR). Solder wires to the
+   Arduino before it goes in the box.
+4. **Ground bus.** One wire from switch to switch, on to the LED's common leg, the power socket's centre pin and GND.
+5. **Switches.** The other leg of each switch to its pin: 1 → D2, 2 → D3, 3 → D6, 4 → D8.
+6. **LED.** Green leg via 220 Ω to D4, red leg via 220 Ω to D5. For a common anode LED, take the common leg to 5V instead
+   of ground.
+7. **MIDI.** TX (D1) via 220 Ω to pin 5, 5V via 220 Ω to pin 4 (10 Ω and 33 Ω on a 3.3 V board).
+8. **Power.** The power socket's sleeve to VIN / RAW, the centre pin to GND.
+9. **Insulate** the back of the switches and the inside of the box under the Arduino with tape, and fix the Arduino with a
+   little hot glue or foam tape. Keep the USB port reachable – through a hole, a panel-mount USB extension, or by
+   opening the bottom plate – for the setup.
+
+#### Before you power it up
+
+- Check with a multimeter that there is no short between VIN and GND, or between 5V and GND.
+- Press each switch: its pin should beep to GND only while pressed.
+- Connect the 9 V supply on its own first and check that the Arduino's power LED lights.
+
+Then [install the firmware and set it up](#getting-started) in the web editor or the Android app.
 
 ## Sketches
 
