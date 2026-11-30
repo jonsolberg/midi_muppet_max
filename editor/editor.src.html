@@ -238,7 +238,7 @@ kbd{font:600 .8rem ui-monospace,monospace;background:var(--chip);border:1px soli
 // ------------------------------------------------------------ config format (matches the firmware)
 const CFG_SIZE = 53, CFG_VERSION = 1;
 const T = {NONE:0, PC:1, CC:2, TOGGLE:3, MOMENTARY:4, NEXT:5, PREV:6, HXTUNER:7, PCBANK:8};
-const FW_LATEST = 5;   // firmware version built into this editor
+const FW_LATEST = 6;   // firmware version built into this editor
 const FLAG_LED = 1, FLAG_LOOPER = 2, FLAG_TWO = 4, FLAG_LED_INV = 8, FLAG_LED_HOLD = 16, FLAG_GLOW = 32;
 const POS_NAMES = ['Top left', 'Top right', 'Bottom left', 'Bottom right'];
 const POS_NAMES_2 = ['Left', 'Right'];
@@ -601,12 +601,12 @@ const Led = {
     const c = state.cfg, x = c.actions[slot], col = slot & 1 ? 'r' : 'g';
     if (c.ledMode !== 'flash') return;
     switch (x.type) {
-      case T.PC: case T.PCBANK: this.program = x.a; return this.flash(col, this.program % 4 + 1);
+      case T.PC: case T.PCBANK: this.program = x.a; return this.flash(col, (this.program + 3) % 4 + 1);
       case T.NEXT: case T.PREV: {
         const lo = Math.min(x.a, x.b), hi = Math.max(x.a, x.b), up = x.type === T.NEXT;
         if (this.program < lo || this.program > hi) this.program = up ? lo : hi;
         else this.program = up ? (this.program >= hi ? lo : this.program + 1) : (this.program <= lo ? hi : this.program - 1);
-        return this.flash(col, this.program % 4 + 1);
+        return this.flash(col, (this.program + 3) % 4 + 1);
       }
       case T.CC: return this.flash(col, 1);
       case T.TOGGLE: this.toggled[slot] = !this.toggled[slot]; return this.flash(this.toggled[slot] ? 'g' : 'r', 1);

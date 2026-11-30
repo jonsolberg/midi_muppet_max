@@ -119,7 +119,7 @@
 
 #include <EEPROM.h>
 
-#define FW_VERSION 5
+#define FW_VERSION 6
 
 // ---------------------------------------------------------------- pins
 const uint8_t BTN_PINS[4] = {2, 3, 6, 8};
@@ -280,6 +280,10 @@ uint8_t glowLevel() {
   return g ? g : 1;
 }
 
+// Flashes for a program change, counted from the number shown in the editor (0–127):
+// 1, 5, 9 … flash once, 2, 6 … twice, 3, 7 … three times, 4, 8 … and 0 four times.
+uint8_t pcFlashes(uint8_t prog) { return (prog + 3) % 4 + 1; }
+
 void flash(uint8_t led, uint8_t times) {
   if (!(cfg[P_FLAGS] & FLAG_LED_FEEDBACK) || times == 0) return;
   flashLed = led;
@@ -373,13 +377,13 @@ void runAction(uint8_t slot, bool released) {
     case A_PC:
       program = p[2];
       midiProgChange(ch, program);
-      flash(led, program % 4 + 1);
+      flash(led, pcFlashes(program));
       break;
     case A_PC_BANK:
       midiCtrlChange(ch, 0, p[3]);      // bank select first, then the program
       program = p[2];
       midiProgChange(ch, program);
-      flash(led, program % 4 + 1);
+      flash(led, pcFlashes(program));
       break;
     case A_CC:
       midiCtrlChange(ch, p[2], p[3]);
@@ -401,7 +405,7 @@ void runAction(uint8_t slot, bool released) {
       else if (p[0] == A_PC_NEXT) program = (program >= hi) ? lo : program + 1;
       else program = (program <= lo) ? hi : program - 1;
       midiProgChange(ch, program);
-      flash(led, program % 4 + 1);
+      flash(led, pcFlashes(program));
       break;
     }
     case A_HX_TUNER:

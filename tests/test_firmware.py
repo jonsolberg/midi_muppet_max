@@ -99,6 +99,17 @@ def press(s, b, ms):
     s.pin(b, 0); s.run(ms); s.pin(b, 1); s.run(60)
 
 
+def flashes(s, b, ms=100):
+    """Press and release a switch, then count how many times the green LED lights."""
+    s.pin(b, 0); s.run(ms); s.pin(b, 1)
+    n, was = 0, 0
+    for _ in range(90):
+        g = s.duty(10) > 0.05    # the LED is dimmed with PWM, so look at a 10 ms window
+        if g and not was: n += 1
+        was = g
+    return n
+
+
 def suite(elf, mcu, mhz):
     print(f'===== {mcu} {mhz} MHz')
     s = Sim(elf, mcu, mhz)
@@ -113,10 +124,15 @@ def suite(elf, mcu, mhz):
     check('default: short press button 4 sends PC 2', s.take(), b'\xC0\x02')
     s.run(1000); s.take()
     check('nothing sent while idle', s.run(500), b'')
+    # program change flashes follow the number shown in the editor: 1 once … 4 four times, 0 four times
+    s.run(500); s.take()
+    for btn, prog, want in ((1, 1, 1), (4, 2, 2), (3, 3, 3), (2, 0, 4)):
+        check(f'PC {prog} flashes {want} time(s)', flashes(s, btn), want)
+    s.run(200); s.take()
 
     # --- setup mode
     hello = setup(s)
-    check('hello reply', hello.split(b'\r\n')[0], b'MM4 5 %s 53 %d' % (b'168' if '168' in mcu else b'328', mhz))
+    check('hello reply', hello.split(b'\r\n')[0], b'MM4 6 %s 53 %d' % (b'168' if '168' in mcu else b'328', mhz))
     s.send('R'); s.run(50)
     check('read default config', s.take().strip(), b'C ' + blob().hex().upper().encode())
     press(s, 3, 100)

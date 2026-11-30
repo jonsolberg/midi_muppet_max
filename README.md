@@ -37,7 +37,8 @@ app with a USB OTG cable. No Arduino IDE needed. To install the APK, allow your 
 5. Click **Save to pedal**, disconnect and play. The settings are kept in the Arduino's EEPROM.
 
 Setups can also be exported to a file and imported again. If the pedal has older firmware, the editor
-suggests an update (firmware 5 adds bank + program, used by the Strymon pedals).
+suggests an update (firmware 5 adds bank + program, used by the Strymon pedals; firmware 6 counts the program
+change flashes from the number you type in the editor).
 
 ### Browsers and the Android app
 
@@ -117,7 +118,7 @@ There is also *MIDI Muppet HX (two buttons) – as it came*, and an empty setup 
 
 The pedal picture in the editor has a working LED that does what the real one does: it blinks green/red in
 setup mode, flashes three times green when the pedal starts, goes dark while firmware is installed and
-flashes when you press a switch (on the pedal or in the picture). A program change flashes 1–4 times, a toggle
+flashes when you press a switch (on the pedal or in the picture). A program change flashes 1–4 times (program 1 once, 2 twice, 3 three, 4 four, 5 once again …), a toggle
 flashes green for on and red for off.
 
 On the pedal, the LED can flash when a switch sends, light only while a switch is held (green, then red once
