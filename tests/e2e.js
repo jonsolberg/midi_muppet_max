@@ -269,7 +269,7 @@ async function waitText(sel, re, ms) {
   check('saves to the pedal: ' + sm, /✓/.test(sm), sm);
   if (process.env.DUMPLOG) console.log('status=', await text('#statusText').catch(e=>e.message), 'saveDisabled=', await page.$eval('#btnSave', e => e.disabled), 'LOG:', await page.evaluate(() => LOG.slice(-30).join('\n')), 'errors', errors);
   const want = await page.evaluate(() => Array.from(__mm.encode(__mm.state.cfg), b => b.toString(16).padStart(2, '0')).join('').toUpperCase());
-  const ee = await simQuery('eeprom 53', 'EE ');
+  const ee = await simQuery('eeprom 56', 'EE ');
   check('pedal EEPROM matches the editor', ee === want, `\n ee   ${ee}\n want ${want}`);
   check('switch 1 short = CC 64/127, long = next 0..98, switch 3 long = toggle CC80 ch10',
     want.slice(24, 34) === '0200407F00' && want.slice(34, 44) === '0500006200' && want.slice(74, 84) === '030A507F00', want);
@@ -296,9 +296,31 @@ async function waitText(sel, re, ms) {
   check('reconnects', (await waitText('#statusText', /^Connected|Not connected/, 20000)) === 'Connected');
   check('reads the HX setup back', (await page.$eval('#profile', e => e.value)) === '1');
 
+  // 6b. MIDI clock: tap tempo on switch 1, start tempo 100 BPM
+  await page.select('#template', 'empty'); await page.click('#btnTemplate');
+  await page.click('#legend li[data-b="0"]');
+  await page.select('.press[data-slot="0"] select[data-dev]', 'clock');
+  await page.select('.press[data-slot="0"] select[data-choice]', 'clk-tap');
+  check('clock commands have no MIDI channel', (await page.$('.press[data-slot="0"] select[data-ch]')) === null);
+  await page.$eval('#bpm', e => { e.value = '100'; e.dispatchEvent(new Event('change')); });
+  await page.click('#btnSave');
+  check('clock setup saved', /✓/.test(await waitText('#pedalMsg', /✓|failed/, 15000)));
+  const eec = await simQuery('eeprom 56', 'EE ');
+  check('pedal stores tap tempo and 100 BPM', eec.slice(24, 26) === '09' && eec.slice(104, 110) === '640000', eec);
+  txLog = [];
+  await page.click('#btnDisconnect'); await sleep(800);
+  pending.push('baud 31250');
+  await sleep(1500);
+  check('clock off until the first tap', !txLog.join('').includes('F8'), txLog.join(''));
+  pending.push('pin 1 0'); await sleep(100); pending.push('pin 1 1'); await sleep(500);
+  check('tap tempo starts the MIDI clock', (txLog.join('').match(/F8/g) || []).length >= 3, txLog.join(''));
+  await page.click('#btnConnect');
+  check('reconnects after the clock test', (await waitText('#statusText', /^Connected|Not connected/, 20000)) === 'Connected');
+  check('reads the tempo back', (await page.$eval('#bpm', e => e.value)) === '100');
+
   // 7. export / import round trip
   const exported = await page.evaluate(() => JSON.stringify({format: 'midi-muppet-max', setup: Array.from(__mm.encode(__mm.state.cfg), b => b.toString(16).padStart(2, '0')).join('')}));
-  check('export format is plain JSON', JSON.parse(exported).setup.length === 106);
+  check('export format is plain JSON', JSON.parse(exported).setup.length === 112);
 
   // 7b. original two button MIDI Muppet HX
   await page.select('#template', 'original'); await page.click('#btnTemplate');
@@ -310,7 +332,7 @@ async function waitText(sel, re, ms) {
   await page.screenshot({path: `${SHOTS}/${tag}-6-original.png`, fullPage: true});
   await page.click('#btnSave');
   check('original setup saved', /✓/.test(await waitText('#pedalMsg', /✓|failed/, 15000)));
-  const ee2 = await simQuery('eeprom 53', 'EE ');
+  const ee2 = await simQuery('eeprom 56', 'EE ');
   check('pedal stores two-switch flag and HX profile', (parseInt(ee2.slice(10, 12), 16) & 4) === 4 && ee2.slice(6, 8) === '01', ee2);
   await page.select('#hardware', '4');
   check('back to 4 switches shows 4 switches', (await page.$$eval('#pedal .sw', l => l.length)) === 4);

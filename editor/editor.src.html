@@ -157,6 +157,16 @@ kbd{font:600 .8rem ui-monospace,monospace;background:var(--chip);border:1px soli
           <label style="color:var(--ink)"><input type="checkbox" id="idleGlow"> Faint red when idle, to show the pedal is on</label></div>
         <div class="row" id="looperRow"><label for="looper">HX looper mode</label>
           <label style="color:var(--ink)"><input type="checkbox" id="looper"> Include the looper when switching modes</label></div>
+        <h3>MIDI clock</h3>
+        <div class="row"><label for="bpm">Tempo</label>
+          <div><input type="number" id="bpm" min="30" max="300" style="width:6em"> BPM<div class="hint">The tempo the clock starts at. Tap tempo and Set tempo change it while you play.</div></div></div>
+        <div class="row"><label for="clockRun">Clock</label>
+          <label style="color:var(--ink)"><input type="checkbox" id="clockRun"> Send MIDI clock from power-up</label></div>
+        <div class="row"><label for="clockStartStop">Start/Stop</label>
+          <label style="color:var(--ink)"><input type="checkbox" id="clockStartStop"> Send Start and Stop when the clock is turned on and off</label>
+          <div class="hint" style="grid-column:2">Loopers and drum machines may start playing on Start – leave this off unless you want that.</div></div>
+        <div class="row" id="clockLedRow"><label for="clockLed">Tempo LED</label>
+          <label style="color:var(--ink)"><input type="checkbox" id="clockLed"> Blink green on every beat while the clock runs</label></div>
         <h3>Start from a ready-made setup</h3>
         <div class="toolbar">
           <select id="template" style="max-width:340px">
@@ -236,9 +246,12 @@ kbd{font:600 .8rem ui-monospace,monospace;background:var(--chip);border:1px soli
  */
 
 // ------------------------------------------------------------ config format (matches the firmware)
-const CFG_SIZE = 53, CFG_VERSION = 1;
-const T = {NONE:0, PC:1, CC:2, TOGGLE:3, MOMENTARY:4, NEXT:5, PREV:6, HXTUNER:7, PCBANK:8};
-const FW_LATEST = 6;   // firmware version built into this editor
+const CFG_SIZE = 56, CFG_VERSION = 2;
+const CFG_SIZE_1 = 53;  // setups of firmware 1–6 (version 1, no MIDI clock)
+const T = {NONE:0, PC:1, CC:2, TOGGLE:3, MOMENTARY:4, NEXT:5, PREV:6, HXTUNER:7, PCBANK:8, TAP:9, CLOCK:10, TEMPO:11};
+const FW_LATEST = 7;   // firmware version built into this editor
+const CLK_RUN = 1, CLK_STARTSTOP = 2, CLK_LED = 4;
+const usesClock = c => c.clockRun || c.actions.some(x => x.type >= T.TAP);
 const FLAG_LED = 1, FLAG_LOOPER = 2, FLAG_TWO = 4, FLAG_LED_INV = 8, FLAG_LED_HOLD = 16, FLAG_GLOW = 32;
 const POS_NAMES = ['Top left', 'Top right', 'Bottom left', 'Bottom right'];
 const POS_NAMES_2 = ['Left', 'Right'];
@@ -251,31 +264,39 @@ const act = (type, ch = 0, a = 0, b = 0, c = 0) => ({type, ch, a, b, c});
 function defaultConfig() {
   const progs = [[1, 5], [0, 4], [3, 7], [2, 6]];
   return {profile: 0, channel: 0, ledMode: 'flash', ledInverted: false, idleGlow: false, looper: true, twoSwitches: false, red: 64, longMs: 800, pos: [3, 2, 1, 0],
+          bpm: 120, clockRun: false, clockStartStop: false, clockLed: false,
           actions: progs.flatMap(([s, l]) => [act(T.PC, 0, s), act(T.PC, 0, l)])};
 }
 
-function encode(c) {
-  const b = new Uint8Array(CFG_SIZE);
-  b[0] = 77; b[1] = 52; b[2] = CFG_VERSION;
+/** size = CFG_SIZE_1 for a pedal with firmware 1–6 (the clock settings are left out) */
+function encode(c, size = CFG_SIZE) {
+  const b = new Uint8Array(size), sum = size - 1;
+  b[0] = 77; b[1] = 52; b[2] = size === CFG_SIZE_1 ? 1 : CFG_VERSION;
   b[3] = c.profile; b[4] = c.channel;
   b[5] = (c.ledMode === 'flash' ? FLAG_LED : 0) | (c.ledMode === 'hold' ? FLAG_LED_HOLD : 0) | (c.looper ? FLAG_LOOPER : 0) |
          (c.twoSwitches ? FLAG_TWO : 0) | (c.ledInverted ? FLAG_LED_INV : 0) | (c.idleGlow ? FLAG_GLOW : 0);
   b[6] = c.red; b[7] = Math.round(c.longMs / 10);
   c.pos.forEach((p, i) => b[8 + i] = p);
   c.actions.forEach((x, i) => b.set([x.type, x.ch, x.a, x.b, x.c], 12 + i * 5));
-  let s = 0x5A; for (let i = 0; i < 52; i++) s += b[i];
-  b[52] = s & 255;
+  if (size === CFG_SIZE) {
+    b[52] = c.bpm & 255; b[53] = c.bpm >> 8;
+    b[54] = (c.clockRun ? CLK_RUN : 0) | (c.clockStartStop ? CLK_STARTSTOP : 0) | (c.clockLed ? CLK_LED : 0);
+  }
+  let s = 0x5A; for (let i = 0; i < sum; i++) s += b[i];
+  b[sum] = s & 255;
   return b;
 }
 
 function decode(b) {
-  if (b.length !== CFG_SIZE || b[0] !== 77 || b[1] !== 52) throw new Error('not a MIDI Muppet Max setup');
-  if (b[2] !== CFG_VERSION) throw new Error('setup version ' + b[2] + ' is not supported');
+  if ((b.length !== CFG_SIZE && b.length !== CFG_SIZE_1) || b[0] !== 77 || b[1] !== 52) throw new Error('not a MIDI Muppet Max setup');
+  if (b[2] !== (b.length === CFG_SIZE ? CFG_VERSION : 1)) throw new Error('setup version ' + b[2] + ' is not supported');
+  const v2 = b.length === CFG_SIZE, bpm = v2 ? b[52] | (b[53] << 8) : 120;
   const actions = [];
   for (let i = 0; i < 8; i++) { const o = 12 + i * 5; actions.push(act(b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4])); }
   return {profile: b[3], channel: b[4], ledMode: (b[5] & FLAG_LED_HOLD) ? 'hold' : (b[5] & FLAG_LED) ? 'flash' : 'off',
           ledInverted: !!(b[5] & FLAG_LED_INV), idleGlow: !!(b[5] & FLAG_GLOW), looper: !!(b[5] & FLAG_LOOPER), twoSwitches: !!(b[5] & FLAG_TWO),
-          red: b[6], longMs: b[7] * 10, pos: [b[8], b[9], b[10], b[11]], actions};
+          red: b[6], longMs: b[7] * 10, pos: [b[8], b[9], b[10], b[11]], actions,
+          bpm: bpm >= 30 && bpm <= 300 ? bpm : 120, clockRun: v2 && !!(b[54] & CLK_RUN), clockStartStop: v2 && !!(b[54] & CLK_STARTSTOP), clockLed: v2 && !!(b[54] & CLK_LED)};
 }
 
 const hex = b => Array.from(b, x => x.toString(16).padStart(2, '0')).join('').toUpperCase();
@@ -303,6 +324,7 @@ const DEVICES = [
   {id: 'iridium', name: 'Strymon Iridium', note: '300 presets in three banks – the MIDI Muppet Max sends the bank (CC 0) before the program. Program 0 is the Favorite, bank 0 program 127 is Manual mode. Set the Iridium\'s MIDI channel to match.'},
   {id: 'timeline', name: 'Strymon TimeLine', note: 'The original TimeLine (not TimeLine MX): 200 presets, 00A–99B.'},
   {id: 'terraform', name: 'Wampler Terraform', note: 'Needs the Terraform firmware with MIDI CC support (October 2023 or newer).'},
+  {id: 'clock', name: 'MIDI clock – all pedals', note: 'MIDI clock goes to every pedal on the MIDI cable, whatever its channel, so delays, modulation, loopers and drum machines follow one tempo. Set the start tempo under Pedal setup. On the pedals: the TimeLine follows clock by itself; on the MD-200, RC-500 and other BOSS pedals set the MIDI SYNC (clock) setting to AUTO or MIDI.'},
 ];
 const DEV_BY_ID = Object.fromEntries(DEVICES.map(d => [d.id, d]));
 
@@ -429,6 +451,11 @@ const CHOICES = [
   {id: 'tf-fx', dev: 'terraform', label: 'Effect…', make: () => act(T.CC, 0, 2, 0), fields: [num('b', 'Effect (1–11)', 1, 11, 10, -1, v => TF_FX[v - 1])], match: x => x.type === T.CC && x.a === 2 && x.b <= 10},
   {id: 'tf-rotary', dev: 'terraform', label: 'Rotary fast/slow', make: () => act(T.TOGGLE, 0, 9, 0, 127)},
   {id: 'tf-route', dev: 'terraform', label: 'Routing normal / pre-post', make: () => act(T.TOGGLE, 0, 85, 127, 0)},
+  // MIDI clock (sent by the MIDI Muppet Max itself, to every pedal)
+  {id: 'clk-tap', dev: 'clock', label: 'Tap tempo', make: () => act(T.TAP)},
+  {id: 'clk-onoff', dev: 'clock', label: 'MIDI clock on/off', make: () => act(T.CLOCK)},
+  {id: 'clk-tempo', dev: 'clock', label: 'Set tempo…', make: () => act(T.TEMPO), fields: [{key: 'bpm', keys: ['a', 'b'], label: 'Tempo (BPM)', min: 30, max: 300, def: 120,
+    get: x => x.a + x.b * 128, set: (x, v) => { x.a = v % 128; x.b = Math.floor(v / 128); }}]},
 ];
 for (const ch of CHOICES) {
   if (ch.match) continue;
@@ -467,7 +494,8 @@ function describe(x, slot) {
   if (c.id === 'toggle') d = 'CC ' + x.a + ' toggle ' + x.b + '/' + x.c;
   if (c.id === 'momentary') d = 'CC ' + x.a + ' held ' + x.b + '/' + x.c;
   if (c.id === 'next' || c.id === 'prev') d = c.label + ' ' + x.a + '–' + x.b;
-  if (x.ch) d += ' · ch ' + x.ch;
+  if (c.id === 'clk-tempo') d = 'Tempo ' + (x.a + x.b * 128) + ' BPM';
+  if (x.ch && c.dev !== 'clock') d += ' · ch ' + x.ch;
   return d;
 }
 
@@ -612,6 +640,9 @@ const Led = {
       case T.TOGGLE: this.toggled[slot] = !this.toggled[slot]; return this.flash(this.toggled[slot] ? 'g' : 'r', 1);
       case T.MOMENTARY: if (!released) this.flash(col, 1); return;
       case T.HXTUNER: return this.flash(col, 2);
+      case T.TAP: return this.flash('g', 1);
+      case T.CLOCK: this.clockOn = !this.clockOn; return this.flash(this.clockOn ? 'g' : 'r', 1);
+      case T.TEMPO: return this.flash(col, 1);
     }
   },
   /* a switch going down / up, like the firmware's generic and HX button handling */
@@ -684,7 +715,7 @@ function pressEditor(slot, title, tag, disabled) {
   return `<div class="press${disabled ? ' disabled' : ''}" data-slot="${slot}"><h3>${title} <span class="tag">${tag}</span></h3>
     <div class="row"><label>Pedal</label><select data-dev${disabled ? ' disabled' : ''}>${devOpts}</select></div>
     <div class="row"><label>Command</label><select data-choice${disabled ? ' disabled' : ''}>${opts}</select></div>
-    ${x.type !== T.NONE && !disabled ? `<div class="fields">${fields}${chans}</div>${note}` : ''}</div>`;
+    ${x.type !== T.NONE && !disabled ? `<div class="fields">${fields}${ch.dev === 'clock' ? '' : chans}</div>${note}` : ''}</div>`;
 }
 
 function wirePress(slot) {
@@ -728,6 +759,8 @@ function renderSettings() {
   $('ledHint').textContent = c.profile === 1 ? 'In the HX Stomp profile the LED shows the mode; this setting is used for the flashes.'
     : c.ledMode === 'hold' ? 'Green while you press a switch, red once its long press starts.' : '';
   $('looperRow').style.display = c.profile === 1 ? '' : 'none';
+  $('bpm').value = c.bpm; $('clockRun').checked = c.clockRun; $('clockStartStop').checked = c.clockStartStop; $('clockLed').checked = c.clockLed;
+  $('clockLedRow').style.display = c.profile === 1 ? 'none' : '';
   $('profileHint').textContent = c.profile === 1
     ? (c.twoSwitches ? 'Switch 1 is UP and switch 2 is DN, exactly like the original MIDI Muppet HX.' : 'Switches 1 and 2 are UP and DN of the original MIDI Muppet HX; 3 and 4 have their own actions.')
     : 'Every switch has its own short and long press actions.';
@@ -752,10 +785,16 @@ $('ledType').onchange = e => { state.cfg.ledInverted = e.target.value === '1'; c
 $('idleGlow').onchange = e => { state.cfg.idleGlow = e.target.checked; changed(); };
 $('red').onchange = e => { state.cfg.red = +e.target.value; changed(); };
 $('looper').onchange = e => { state.cfg.looper = e.target.checked; changed(); };
+$('bpm').onchange = e => { let v = Math.round(+e.target.value); if (isNaN(v)) v = 120; state.cfg.bpm = Math.max(30, Math.min(300, v)); e.target.value = state.cfg.bpm; changed(); };
+$('clockRun').onchange = e => { state.cfg.clockRun = e.target.checked; changed(); };
+$('clockStartStop').onchange = e => { state.cfg.clockStartStop = e.target.checked; changed(); };
+$('clockLed').onchange = e => { state.cfg.clockLed = e.target.checked; changed(); };
 $('btnTemplate').onclick = () => {
   const t = $('template').value; if (!t) return;
   const n = TEMPLATES[t](); state.pedalHint = n.hint || null; state.slotDev = Array(8).fill(n.hint || null); delete n.hint;
   n.channel = state.cfg.channel; n.ledInverted = state.cfg.ledInverted; n.idleGlow = state.cfg.idleGlow; n.red = state.cfg.red;
+  if (!n.keepClock) { n.bpm = state.cfg.bpm; n.clockRun = state.cfg.clockRun; n.clockStartStop = state.cfg.clockStartStop; n.clockLed = state.cfg.clockLed; }
+  delete n.keepClock;
   if (t !== 'original') { n.pos = state.cfg.pos.slice(); n.twoSwitches = state.cfg.twoSwitches; }
   if (state.sel >= (n.twoSwitches ? 2 : 4)) state.sel = 0;
   state.cfg = n; changed(); renderAll();
@@ -1082,8 +1121,8 @@ async function connect() {
     }
     if (!line) throw new Error('timeout');
     const [, fw, mcu, size, mhz] = line.split(' ');
-    if (+size !== CFG_SIZE) throw new Error('This pedal has a different firmware version – install the firmware again.');
-    pedal.info = {fw: +fw, mcu, mhz: +(mhz || 16)};
+    if (+size !== CFG_SIZE && +size !== CFG_SIZE_1) throw new Error('This pedal has a different firmware version – install the firmware again.');
+    pedal.info = {fw: +fw, mcu, mhz: +(mhz || 16), size: +size};
     try { localStorage.setItem('mm-mhz', String(pedal.info.mhz)); } catch (e) {}
     pedal.connected = true;
     const c = await pedal.request('R', l => l.startsWith('C '));
@@ -1093,7 +1132,7 @@ async function connect() {
     } else { state.cfg = fromPedal; state.slotDev = Array(8).fill(null); setDirty(false); }
     status('Connected', 'on');
     $('pedalInfo').innerHTML = `MIDI Muppet Max config firmware ${pedal.info.fw} · ${pedal.info.mcu === '168' ? 'ATmega168' : 'ATmega328P'} · ${pedal.info.mhz} MHz. The LED blinks green/red while the pedal is in setup mode.`
-      + (pedal.info.fw < FW_LATEST ? ' <b>A newer firmware is available</b> – click “Install firmware” to update (your setup is kept).' : '');
+      + (pedal.info.fw < FW_LATEST ? ' <b>A newer firmware is available</b> – click “Install firmware” to update (your setup is kept)' + (pedal.info.size === CFG_SIZE_1 ? '. MIDI clock and tap tempo need it.' : '.') : '');
     Led.setup();
     renderAll(); updateButtons();
   } catch (e) {
@@ -1136,7 +1175,10 @@ async function save() {
   try {
     if (pedal.info && pedal.info.fw < 5 && state.cfg.actions.some(x => x.type === T.PCBANK))
       throw new Error('this setup uses bank + program (Strymon Iridium or TimeLine presets), which needs a newer firmware. Click “Install firmware” – your setup is kept – then save again.');
-    const data = encode(state.cfg);
+    const size = (pedal.info && pedal.info.size) || CFG_SIZE;
+    if (size === CFG_SIZE_1 && usesClock(state.cfg))
+      throw new Error('this setup uses MIDI clock or tap tempo, which needs firmware 7. Click “Install firmware” – your setup is kept – then save again.');
+    const data = encode(state.cfg, size);
     const r = await pedal.request('W ' + hex(data), l => l === 'OK' || l.startsWith('ERR'), 3000);
     if (r !== 'OK') throw new Error(r);
     const c = await pedal.request('R', l => l.startsWith('C '));

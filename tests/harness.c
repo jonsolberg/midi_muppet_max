@@ -6,6 +6,7 @@
 //   sendhex <hex>     queue raw bytes
 //   pin <1-4> <0|1>   drive button (0 = pressed)
 //   eeprom <n>        print first n EEPROM bytes as "EE <hex>"
+//   eepromwrite <hex> write bytes to the EEPROM from address 0
 //   reset             reset the MCU (EEPROM is kept)
 //   led               print "LED g=<0|1>"
 #include <stdio.h>
@@ -142,6 +143,12 @@ int main(int argc, char **argv) {
       int n = atoi(line + 7); avr_eeprom_desc_t d = { .ee = NULL, .offset = 0, .size = n };
       avr_ioctl(avr, AVR_IOCTL_EEPROM_GET, &d);
       printf("EE "); for (int i = 0; i < n; i++) printf("%02X", d.ee[i]); printf("\n");
+    }
+    else if (!strncmp(line, "eepromwrite ", 12)) {   // eepromwrite <hex>: write bytes from address 0
+      const char *h = line + 12; static uint8_t b[1024]; int n = 0;
+      while (h[0] && h[1] && n < 1024) { unsigned v; sscanf(h, "%2x", &v); b[n++] = v; h += 2; }
+      avr_eeprom_desc_t d = { .ee = b, .offset = 0, .size = n };
+      avr_ioctl(avr, AVR_IOCTL_EEPROM_SET, &d);
     }
     else if (!strcmp(line, "reset")) {   // power cycle: new chip, same EEPROM
       static uint8_t ee[1024];

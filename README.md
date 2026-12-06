@@ -69,6 +69,7 @@ command**; the command list changes with the pedal:
 | Strymon Iridium | Preset 1–300, Favorite, Manual mode, next/previous preset, bypass, FAV and ON footswitches, amp (round, chime, punch), amp bypass, cab, room size, every knob to a value, volume pedal and its pre/post position, expression, MIDI expression on/off |
 | Strymon TimeLine (not MX) | Preset 00A–99B, next/previous preset, bypass, tap tempo, A and B footswitches, infinite repeats, looper (record, play, stop, undo, redo, reverse, half speed) |
 | Wampler Terraform | Preset, next/previous preset, bypass, tap tempo, effect, rotary fast/slow, routing |
+| MIDI clock – all pedals | Tap tempo, MIDI clock on/off, set tempo (30–300 BPM) |
 
 The commands follow each maker's official MIDI documentation:
 
@@ -98,6 +99,29 @@ Good editors for creating and organising the presets on each pedal:
 A switch without a long press reacts as soon as you step on it. With a long press, the short press is sent
 when you lift your foot. The long press time and the MIDI channel are settings too, and each command can use
 its own channel.
+
+### MIDI clock and tap tempo
+
+From firmware 7 the MIDI Muppet Max can send MIDI clock (24 ticks per beat), so every pedal on the MIDI cable
+follows one tempo – delays, modulation, loopers and drum machines alike. Clock is not tied to a MIDI channel.
+
+- **Tempo** (30–300 BPM) under *Pedal setup* is the tempo the clock starts at, and **Send MIDI clock from
+  power-up** decides whether it runs from the start.
+- **Tap tempo** (pedal *MIDI clock – all pedals*) sets the tempo from the time between your taps: the
+  average of the last three gaps, starting over after a two-second pause. Each tap also starts the beat, so
+  the downbeat lands where you tap, and the first tap starts the clock if it is off.
+- **Set tempo** jumps straight to a tempo, for example on the long press of a song's preset switch.
+- **MIDI clock on/off** stops and starts the clock. With *Send Start and Stop* on, the pedal also sends MIDI
+  Start and Stop – leave that off unless you want a looper or drum machine to start and stop with it.
+- **Tempo LED** blinks the LED green on every beat while the clock runs (Generic profile).
+
+On the receiving pedals: the Strymon TimeLine follows MIDI clock by itself (use its global tempo setting if
+you want the clock to override the preset tempos). On BOSS 200-series pedals such as the MD-200, and on the
+RC-500, set the MIDI sync/clock setting to *AUTO* or *MIDI*. The RC-500 stretches loops that are already
+recorded when the tempo changes, so set its sync to *INTERNAL* if you don't want that.
+
+A setup saved by an older firmware is kept when you install firmware 7: the pedal converts it and adds the
+clock settings (120 BPM, clock off).
 
 ### Ready-made setups
 
@@ -296,7 +320,8 @@ plain text and is described at the top of the sketch.
 `tests/` runs the real compiled firmware in the [simavr](https://github.com/buserror/simavr) AVR simulator:
 
 - `test_firmware.py` checks the setup protocol, every action type, short/long press timing, all
-  HX Stomp modes, the two switch mode and the LED options on ATmega168 and ATmega328P, at 16 and 8 MHz.
+  HX Stomp modes, the two switch mode, the LED options, MIDI clock and tap tempo timing, and that a setup from
+  an older firmware survives the update, on ATmega168 and ATmega328P, at 16 and 8 MHz.
 - `e2e.js` opens the editor in headless Chrome with a simulated serial port (or, with `USB_CH340=1`, a
   simulated CH340 over WebUSB, as on Android) wired to the simulated pedal. With `ANDROID_APP=1` the same CH340 sits behind a
   simulated Android app bridge (`window.AndroidUsb`), so the app's USB layer

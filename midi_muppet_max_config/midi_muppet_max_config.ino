@@ -114,12 +114,24 @@
                          HX Stomp profile, the tuner mode
   8 Bank + Program       a = program, b = bank (CC 0), for pedals with more
                          than 128 presets (Strymon Iridium, TimeLine)
+  9 Tap tempo            sets the MIDI clock tempo from the time between taps
+                         (and starts the clock if it is stopped)
+ 10 MIDI clock on/off    starts or stops sending MIDI clock
+ 11 Set tempo            a + b * 128 = tempo in BPM (and starts the clock)
+
+  MIDI clock
+  ----------
+  The pedal can send MIDI clock (24 ticks per quarter note) so that delays,
+  loopers and drum machines follow one tempo. The start tempo and whether the
+  clock runs from power-up are set in the editor; tap tempo, Set tempo and
+  MIDI clock on/off change it while you play. Optionally Start/Stop is sent
+  when the clock is switched on and off, and the LED blinks in time.
 
 **************************************************************************/
 
 #include <EEPROM.h>
 
-#define FW_VERSION 6
+#define FW_VERSION 7
 
 // ---------------------------------------------------------------- pins
 const uint8_t BTN_PINS[4] = {2, 3, 6, 8};
@@ -128,12 +140,12 @@ const uint8_t BTN_PINS[4] = {2, 3, 6, 8};
 
 // ---------------------------------------------------------------- config
 #define CFG_ADDR      0
-#define CFG_SIZE      53
-#define CFG_VERSION   1
+#define CFG_SIZE      56
+#define CFG_VERSION   2
 #define HX_MODE_ADDR  100   // last HX Stomp mode, kept between power-ups
 
 enum { P_MAGIC0 = 0, P_MAGIC1, P_VERSION, P_PROFILE, P_CHANNEL, P_FLAGS,
-       P_RED, P_LONG, P_POS, P_ACTIONS = 12, P_CHECKSUM = 52 };
+       P_RED, P_LONG, P_POS, P_ACTIONS = 12, P_BPM_LO = 52, P_BPM_HI, P_CLOCK, P_CHECKSUM };
 
 #define PROFILE_GENERIC 0
 #define PROFILE_HX      1
@@ -145,7 +157,14 @@ enum { P_MAGIC0 = 0, P_MAGIC1, P_VERSION, P_PROFILE, P_CHANNEL, P_FLAGS,
 #define FLAG_LED_HOLD     0x10   // generic profile: LED lit only while a switch is held
 #define FLAG_IDLE_GLOW    0x20   // generic profile: faint red when idle, shows the pedal is on
 
-enum { A_NONE = 0, A_PC, A_CC, A_CC_TOGGLE, A_CC_MOMENTARY, A_PC_NEXT, A_PC_PREV, A_HX_TUNER, A_PC_BANK };
+#define CLOCK_RUN         0x01   // send MIDI clock from power-up
+#define CLOCK_STARTSTOP   0x02   // send Start / Stop when the clock is switched on / off
+#define CLOCK_LED         0x04   // generic profile: the LED blinks green on every beat
+#define BPM_MIN 30
+#define BPM_MAX 300
+
+enum { A_NONE = 0, A_PC, A_CC, A_CC_TOGGLE, A_CC_MOMENTARY, A_PC_NEXT, A_PC_PREV, A_HX_TUNER, A_PC_BANK,
+       A_TAP, A_CLOCK, A_TEMPO };
 
 uint8_t cfg[CFG_SIZE];
 
@@ -178,6 +197,7 @@ void defaultConfig() {
   cfg[P_FLAGS] = FLAG_LED_FEEDBACK | FLAG_HX_LOOPER;
   cfg[P_RED] = 64;
   cfg[P_LONG] = 80;  // 800 ms
+  cfg[P_BPM_LO] = 120; cfg[P_BPM_HI] = 0;   // 120 BPM, clock off
   for (uint8_t i = 0; i < 4; i++) cfg[P_POS + i] = 3 - i;   // top row 4 3, bottom row 2 1 (editor picture only)
   const uint8_t progs[4][2] = {{1, 5}, {0, 4}, {3, 7}, {2, 6}};
   for (uint8_t b = 0; b < 4; b++) {
@@ -187,14 +207,28 @@ void defaultConfig() {
   cfg[P_CHECKSUM] = checksum(cfg);
 }
 
+uint16_t cfgBpm(const uint8_t *c) { return c[P_BPM_LO] | (c[P_BPM_HI] << 8); }
+
 bool configValid(const uint8_t *c) {
   return c[P_MAGIC0] == 'M' && c[P_MAGIC1] == '4' && c[P_VERSION] == CFG_VERSION &&
-         c[P_CHANNEL] <= 15 && c[P_PROFILE] <= PROFILE_HX && c[P_CHECKSUM] == checksum(c);
+         c[P_CHANNEL] <= 15 && c[P_PROFILE] <= PROFILE_HX &&
+         cfgBpm(c) >= BPM_MIN && cfgBpm(c) <= BPM_MAX && c[P_CHECKSUM] == checksum(c);
 }
 
 void loadConfig() {
   for (uint8_t i = 0; i < CFG_SIZE; i++) cfg[i] = EEPROM.read(CFG_ADDR + i);
-  if (!configValid(cfg)) defaultConfig();
+  if (configValid(cfg)) return;
+  // A setup saved by firmware 1–6 (version 1, 53 bytes, checksum at byte 52):
+  // keep it, add the MIDI clock settings (120 BPM, clock off) and save it in the new format.
+  uint8_t s = 0x5A;
+  for (uint8_t i = 0; i < 52; i++) s += cfg[i];
+  if (cfg[P_MAGIC0] == 'M' && cfg[P_MAGIC1] == '4' && cfg[P_VERSION] == 1 && cfg[52] == s) {
+    cfg[P_VERSION] = CFG_VERSION;
+    cfg[P_BPM_LO] = 120; cfg[P_BPM_HI] = 0; cfg[P_CLOCK] = 0;
+    cfg[P_CHECKSUM] = checksum(cfg);
+    if (configValid(cfg)) { saveConfig(); return; }
+  }
+  defaultConfig();
 }
 
 void saveConfig() {
@@ -215,6 +249,82 @@ void midiCtrlChange(uint8_t ch, uint8_t c, uint8_t v) {
 
 uint8_t globalCh() { return cfg[P_CHANNEL]; }
 void cc(uint8_t c, uint8_t v) { midiCtrlChange(globalCh(), c, v); }
+
+// ---------------------------------------------------------------- MIDI clock
+// 24 ticks per quarter note, timed with micros(). Real-time bytes may be sent
+// between the bytes of other messages, so a tick never waits for anything.
+bool clockRunning = false;
+uint16_t bpm = 120;
+uint32_t tickUs = 2500000UL / 120;       // microseconds per tick: 60 s / (bpm * 24)
+uint32_t nextTick = 0;
+uint8_t tickInBeat = 0;                  // 0 = the tick that starts a beat
+unsigned long beatAt = 0;                // millis() of the last beat, for the LED
+
+void setTempo(uint16_t t) {
+  if (t < BPM_MIN) t = BPM_MIN;
+  if (t > BPM_MAX) t = BPM_MAX;
+  bpm = t;
+  tickUs = 2500000UL / t;
+}
+
+// Starts the beat now: the next tick goes out at once and counts as beat 1
+void restartBeat() { nextTick = micros(); tickInBeat = 0; }
+
+void clockStart() {
+  if (clockRunning) return;
+  if (cfg[P_CLOCK] & CLOCK_STARTSTOP) Serial.write(0xFA);   // Start
+  clockRunning = true;
+  restartBeat();
+}
+
+void clockStop() {
+  if (!clockRunning) return;
+  clockRunning = false;
+  if (cfg[P_CLOCK] & CLOCK_STARTSTOP) Serial.write(0xFC);   // Stop
+}
+
+void serviceClock() {
+  if (!clockRunning) return;
+  uint32_t now = micros();
+  if ((int32_t)(now - nextTick) < 0) return;
+  Serial.write(0xF8);
+  if (tickInBeat == 0) beatAt = millis();
+  if (++tickInBeat >= 24) tickInBeat = 0;
+  nextTick += tickUs;
+  if ((int32_t)(now - nextTick) > (int32_t)tickUs) nextTick = now + tickUs;   // fell behind: no burst of ticks
+}
+
+// Tap tempo: the average of the last three gaps between taps, a pause of
+// more than two seconds starts over. Every tap also starts the beat.
+#define TAP_RESET_MS 2000
+unsigned long lastTap = 0;
+uint16_t tapGaps[3];
+uint8_t tapCount = 0;
+
+void tapTempo() {
+  unsigned long now = millis();
+  unsigned long gap = now - lastTap;
+  lastTap = now;
+  if (tapCount && gap <= TAP_RESET_MS && gap >= 60000UL / BPM_MAX / 2) {
+    for (uint8_t i = 2; i > 0; i--) tapGaps[i] = tapGaps[i - 1];
+    tapGaps[0] = gap;
+    uint8_t n = tapCount < 3 ? tapCount : 3;
+    uint32_t sum = 0;
+    for (uint8_t i = 0; i < n; i++) sum += tapGaps[i];
+    setTempo((60000UL * n + sum / 2) / sum);
+    if (tapCount < 3) tapCount++;
+  } else {
+    tapCount = 1;                        // first tap: only starts the beat
+  }
+  if (!clockRunning) clockStart();
+  restartBeat();
+}
+
+// delay() that keeps the clock going
+void wait(uint16_t ms) {
+  unsigned long start = millis();
+  while (millis() - start < ms) serviceClock();
+}
 
 // ---------------------------------------------------------------- LED
 // Flashes run in the background so buttons never wait for the LED.
@@ -308,9 +418,9 @@ void updateFlash() {
 void flashBlocking(uint8_t led, uint8_t times, uint16_t ms) {
   for (uint8_t i = 0; i < times; i++) {
     if (led == LED_RED) ledRed(true); else ledGreen(true);
-    delay(ms);
+    wait(ms);
     ledGreen(false); ledRed(false);
-    delay(ms);
+    wait(ms);
   }
 }
 
@@ -412,6 +522,20 @@ void runAction(uint8_t slot, bool released) {
       if (cfg[P_PROFILE] == PROFILE_HX) hxToggleTuner();
       else { midiCtrlChange(ch, 68, 0); flash(led, 2); }
       break;
+    case A_TAP:
+      tapTempo();
+      flash(LED_GRN, 1);
+      break;
+    case A_CLOCK:
+      if (clockRunning) { clockStop(); flash(LED_RED, 1); }
+      else { clockStart(); flash(LED_GRN, 1); }
+      break;
+    case A_TEMPO:
+      setTempo(p[2] | (p[3] << 7));
+      if (!clockRunning) clockStart();
+      restartBeat();
+      flash(led, 1);
+      break;
   }
 }
 
@@ -454,6 +578,7 @@ void idleLeds() {
   }
   if (longp) leds(0, brightness());
   else if (down) leds(brightness(), 0);
+  else if (clockRunning && (cfg[P_CLOCK] & CLOCK_LED) && millis() - beatAt < 60) leds(brightness(), 0);
   else leds(0, glowLevel());
 }
 
@@ -472,7 +597,7 @@ void hxEnterMode(modes_t m) {
   MODE_BEFORE_SNAPSHOT = MODE;
   LPR_MODE = STOP;
   if (MODE == LOOPER) {
-    for (uint8_t i = 0; i < 6; i++) { ledGreen(i & 1); ledRed(!(i & 1)); delay(75); }
+    for (uint8_t i = 0; i < 6; i++) { ledGreen(i & 1); ledRed(!(i & 1)); wait(75); }
   } else {
     flashBlocking(MODE == SCROLL ? LED_RED : LED_GRN, 5, 30);
   }
@@ -730,6 +855,9 @@ void startFootSwitch() {
     onDown = genericDown; onUp = genericUp; onLong = genericLong;
     if (cfg[P_FLAGS] & FLAG_LED_FEEDBACK) flashBlocking(LED_GRN, 3, 60);   // "I'm alive"
   }
+  setTempo(cfgBpm(cfg));
+  clockRunning = false;
+  if (cfg[P_CLOCK] & CLOCK_RUN) clockStart();
 }
 
 void setup() {
@@ -744,6 +872,7 @@ void setup() {
 }
 
 void loop() {
+  serviceClock();
   readButtons();
   if (flashing()) updateFlash();
   else if (cfg[P_PROFILE] == PROFILE_HX) hxLeds();

@@ -63,15 +63,16 @@ class Sim:
 
 
 # ---- config blob (must match the firmware and the editor)
-NONE, PC, CC, TOGGLE, MOMENTARY, NEXT, PREV, HXTUNER, PCBANK = range(9)
+NONE, PC, CC, TOGGLE, MOMENTARY, NEXT, PREV, HXTUNER, PCBANK, TAP, CLOCK, TEMPO = range(12)
 
 
-def blob(profile=0, channel=0, flags=3, red=64, long10=80, pos=(3, 2, 1, 0), actions=None):
-    b = bytearray(b'M4') + bytes([1, profile, channel, flags, red, long10]) + bytes(pos)
+def blob(profile=0, channel=0, flags=3, red=64, long10=80, pos=(3, 2, 1, 0), actions=None, bpm=120, clock=0):
+    b = bytearray(b'M4') + bytes([2, profile, channel, flags, red, long10]) + bytes(pos)
     acts = actions or [(PC, 0, 1, 0, 0), (PC, 0, 5, 0, 0), (PC, 0, 0, 0, 0), (PC, 0, 4, 0, 0),
                        (PC, 0, 3, 0, 0), (PC, 0, 7, 0, 0), (PC, 0, 2, 0, 0), (PC, 0, 6, 0, 0)]
     for a in acts: b += bytes(a)
-    assert len(b) == 52
+    b += bytes([bpm & 255, bpm >> 8, clock])
+    assert len(b) == 55
     b.append((0x5A + sum(b)) & 0xFF)
     return bytes(b)
 
@@ -132,7 +133,7 @@ def suite(elf, mcu, mhz):
 
     # --- setup mode
     hello = setup(s)
-    check('hello reply', hello.split(b'\r\n')[0], b'MM4 6 %s 53 %d' % (b'168' if '168' in mcu else b'328', mhz))
+    check('hello reply', hello.split(b'\r\n')[0], b'MM4 7 %s 56 %d' % (b'168' if '168' in mcu else b'328', mhz))
     s.send('R'); s.run(50)
     check('read default config', s.take().strip(), b'C ' + blob().hex().upper().encode())
     press(s, 3, 100)
@@ -151,7 +152,7 @@ def suite(elf, mcu, mhz):
         (CC, 0, 64, 127, 0), (HXTUNER, 0, 0, 0, 0)])            # 4: tap, tuner
     s.send('W ' + cfg.hex()); s.run(400)
     check('valid config saved', s.take(), b'OK\r\n')
-    check('EEPROM holds the config', s.eeprom(53), cfg)
+    check('EEPROM holds the config', s.eeprom(56), cfg)
     s.send('R'); s.run(50)
     check('read back saved config', s.take().strip(), b'C ' + cfg.hex().upper().encode())
     s.send('Q'); s.run(700)
@@ -253,6 +254,63 @@ def suite(elf, mcu, mhz):
     press(s, 2, 100)
     check('two switches: DN still works (looper record or previous preset)', s.take() in (b'\xB0\x3C\x7F', b'\xB0\x48\x00'), True)
     # --- LED: light while held, common anode LED (lit when the pin is LOW)
+    # --- a setup saved by firmware 6 (version 1, 53 bytes) is kept by firmware 7
+    old = bytearray(blob(channel=3, actions=[(PC, 0, 9, 0, 0)] + [(NONE, 0, 0, 0, 0)] * 7)[:52])
+    old[2] = 1
+    old.append((0x5A + sum(old)) & 0xFF)
+    s.cmd('eepromwrite ' + old.hex()); s.reset(); s.run(2100); s.take()
+    press(s, 1, 100)
+    check('old setup kept after the update: switch 1 sends PC 9 on channel 4', s.take(), b'\xC3\x09')
+    check('old setup converted and saved', s.eeprom(56), blob(channel=3, actions=[(PC, 0, 9, 0, 0)] + [(NONE, 0, 0, 0, 0)] * 7))
+
+    # --- MIDI clock and tap tempo
+    def ticks(ms):
+        s.take(); s.run(ms); return s.take().count(0xF8)
+    def tap(b, gap):
+        s.pin(b, 0); s.run(50); s.pin(b, 1); s.run(gap - 50)
+    setup(s)
+    s.send('W ' + blob(bpm=120, clock=1).hex()); s.run(400); s.send('Q'); s.run(900); s.take()
+    n = ticks(1000)
+    check(f'clock from power-up at 120 BPM: 48 ticks a second (got {n})', 47 <= n <= 49, True)
+    press(s, 1, 100)
+    t = s.take()
+    check('a program change while the clock runs', bytes(x for x in t if x != 0xF8), b'\xC0\x01')
+    clk = blob(clock=2, bpm=100, actions=[(TAP, 0, 0, 0, 0), (NONE, 0, 0, 0, 0), (TEMPO, 0, 90, 0, 0), (NONE, 0, 0, 0, 0),
+                                          (CLOCK, 0, 0, 0, 0), (NONE, 0, 0, 0, 0), (TEMPO, 0, 200 & 127, 200 >> 7, 0), (NONE, 0, 0, 0, 0)])
+    setup(s)
+    s.send('W ' + clk.hex()); s.run(400); s.send('Q'); s.run(900); s.take()
+    check('clock off from power-up: nothing sent', s.run(500), b'')
+    s.take()
+    for _ in range(4): tap(1, 500)
+    t = s.take()
+    check('first tap sends Start', t[:1], b'\xFA')
+    n = ticks(1000)
+    check(f'four taps 500 ms apart: 120 BPM, 48 ticks a second (got {n})', 47 <= n <= 49, True)
+    for _ in range(4): tap(1, 400)
+    n = ticks(1000)
+    check(f'taps 400 ms apart: 150 BPM, 60 ticks a second (got {n})', 59 <= n <= 61, True)
+    s.run(2500)
+    tap(1, 1000)
+    n = ticks(1000)
+    check(f'one tap after a pause keeps the tempo (got {n})', 59 <= n <= 61, True)
+    press(s, 3, 50)
+    t = s.take()
+    check('clock on/off stops the clock and sends Stop', t[-1:], b'\xFC')
+    check('no ticks after Stop', s.run(500), b'')
+    press(s, 2, 50)
+    t = s.take()
+    check('set tempo starts the clock with Start', t[:1], b'\xFA')
+    n = ticks(1000)
+    check(f'set tempo 90 BPM: 36 ticks a second (got {n})', 35 <= n <= 37, True)
+    press(s, 4, 50)
+    n = ticks(1000)
+    check(f'set tempo 200 BPM (over 127): 80 ticks a second (got {n})', 79 <= n <= 81, True)
+    bad = bytearray(blob(bpm=20)); 
+    setup(s)
+    s.send('W ' + bad.hex()); s.run(300)
+    check('tempo below 30 BPM is refused', s.take().strip().split(b'\r\n')[-1], b'ERR invalid')
+    s.send('Q'); s.run(900); s.take()
+
     def led_setup(flags, red=255):
         setup(s)
         s.send('W ' + blob(flags=flags, red=red).hex()); s.run(400); s.send('Q'); s.run(900); s.take()
