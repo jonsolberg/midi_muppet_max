@@ -63,18 +63,43 @@ class Sim:
 
 
 # ---- config blob (must match the firmware and the editor)
-NONE, PC, CC, TOGGLE, MOMENTARY, NEXT, PREV, HXTUNER, PCBANK, TAP, CLOCK, TEMPO = range(12)
+NONE, PC, CC, TOGGLE, MOMENTARY, NEXT, PREV, HXTUNER, PCBANK, TAP, CLOCK, TEMPO, PAGE, PAGENEXT, PAGEPREV = range(15)
 
 
-def blob(profile=0, channel=0, flags=3, red=64, long10=80, pos=(3, 2, 1, 0), actions=None, bpm=120, clock=0):
-    b = bytearray(b'M4') + bytes([2, profile, channel, flags, red, long10]) + bytes(pos)
-    acts = actions or [(PC, 0, 1, 0, 0), (PC, 0, 5, 0, 0), (PC, 0, 0, 0, 0), (PC, 0, 4, 0, 0),
-                       (PC, 0, 3, 0, 0), (PC, 0, 7, 0, 0), (PC, 0, 2, 0, 0), (PC, 0, 6, 0, 0)]
-    for a in acts: b += bytes(a)
-    b += bytes([bpm & 255, bpm >> 8, clock])
-    assert len(b) == 55
+DEFAULT_ACTS = [(PC, 0, 1, 0, 0), (PC, 0, 5, 0, 0), (PC, 0, 0, 0, 0), (PC, 0, 4, 0, 0),
+                (PC, 0, 3, 0, 0), (PC, 0, 7, 0, 0), (PC, 0, 2, 0, 0), (PC, 0, 6, 0, 0)]
+
+
+def blob(profile=0, channel=0, flags=3, red=64, long10=80, pos=(3, 2, 1, 0), actions=None, bpm=120, clock=0, pages=None):
+    """A version 3 setup: 20 byte header and 160 bytes per page (8 presses x 4 commands).
+    'actions' is one command per press on page 1; 'pages' is [[[cmd, ...] x 8] per page]."""
+    if pages is None: pages = [[[a] for a in (actions or DEFAULT_ACTS)]]
+    h = bytearray(b'M4') + bytes([3, profile, channel, flags, red, long10]) + bytes(pos) + bytes([bpm & 255, bpm >> 8, clock, len(pages), 0, 0, 0, 0])
+    body = bytearray()
+    for pg in pages:
+        assert len(pg) == 8
+        for press in pg:
+            cmds = list(press) + [(NONE, 0, 0, 0, 0)] * (4 - len(press))
+            for c in cmds: body += bytes(c)
+    sm = (0x5A5A + sum(h) + sum(body)) & 0xFFFF
+    h[16] = sm & 255; h[17] = sm >> 8
+    return bytes(h + body)
+
+
+def old_blob(version, channel=0, actions=None, bpm=120, clock=0):
+    """A setup as saved by firmware 1-6 (version 1) or 7 (version 2)."""
+    b = bytearray(b'M4') + bytes([version, 0, channel, 3, 64, 80, 3, 2, 1, 0])
+    for a in (actions or DEFAULT_ACTS): b += bytes(a)
+    if version == 2: b += bytes([bpm & 255, bpm >> 8, clock])
     b.append((0x5A + sum(b)) & 0xFF)
     return bytes(b)
+
+
+def wr(s, data, chunk=32):
+    """Write a setup like the editor: W <addr> <hex> in chunks, then S."""
+    for i in range(0, len(data), chunk):
+        s.send('W %04X %s' % (i, data[i:i + chunk].hex().upper())); s.run(140)
+    s.send('S'); s.run(450)
 
 
 failures = 0
@@ -133,27 +158,31 @@ def suite(elf, mcu, mhz):
 
     # --- setup mode
     hello = setup(s)
-    check('hello reply', hello.split(b'\r\n')[0], b'MM4 7 %s 56 %d' % (b'168' if '168' in mcu else b'328', mhz))
-    s.send('R'); s.run(50)
+    check('hello reply', hello.split(b'\r\n')[0], b'MM4 8 %s 20 %d %d' % (b'168' if '168' in mcu else b'328', mhz, 3 if '168' in mcu else 4))
+    s.send('R'); s.run(150)
     check('read default config', s.take().strip(), b'C ' + blob().hex().upper().encode())
     press(s, 3, 100)
     check('button events reported in setup mode', s.take(), b'P 3 1\r\nP 3 0\r\n')
 
-    bad = bytearray(blob()); bad[20] ^= 1
-    s.send('W ' + bad.hex()); s.run(50)
-    check('bad checksum refused', s.take(), b'ERR invalid\r\n')
+    bad = bytearray(blob()); bad[30] ^= 1
+    wr(s, bad)
+    check('bad checksum refused', s.take().split(b'\r\n')[-2], b'ERR invalid')
+    s.send('R'); s.run(150)
+    check('refused setup: back to the defaults', s.take().strip(), b'C ' + blob().hex().upper().encode())
     s.send('W 1234'); s.run(50)
-    check('short write refused', s.take(), b'ERR size\r\n')
+    check('malformed write refused', s.take(), b'ERR size\r\n')
+    s.send('W 0FF0 00'); s.run(50)
+    check('write beyond the setup area refused', s.take(), b'ERR size\r\n')
 
     cfg = blob(channel=2, long10=50, actions=[
         (MOMENTARY, 0, 52, 127, 0), (CC, 0, 99, 1, 0),          # 1: momentary FS4, long ignored
         (TOGGLE, 5, 6, 127, 0), (NONE, 0, 0, 0, 0),             # 2: toggle CC6 on channel 5, no long -> acts on press
         (NEXT, 0, 0, 3, 0), (PREV, 0, 0, 3, 0),                 # 3: next / prev program in 0..3
         (CC, 0, 64, 127, 0), (HXTUNER, 0, 0, 0, 0)])            # 4: tap, tuner
-    s.send('W ' + cfg.hex()); s.run(400)
-    check('valid config saved', s.take(), b'OK\r\n')
-    check('EEPROM holds the config', s.eeprom(56), cfg)
-    s.send('R'); s.run(50)
+    wr(s, cfg)
+    check('valid config saved', s.take(), b'OK\r\n' * 7)
+    check('EEPROM holds the config', s.eeprom(len(cfg)), cfg)
+    s.send('R'); s.run(150)
     check('read back saved config', s.take().strip(), b'C ' + cfg.hex().upper().encode())
     s.send('Q'); s.run(700)
     check('leave setup mode', s.take().startswith(b'BYE'), True)
@@ -188,7 +217,7 @@ def suite(elf, mcu, mhz):
     # --- bank + program (Strymon Iridium / TimeLine presets above 128)
     setup(s)
     cfg = blob(channel=2, actions=[(PCBANK, 0, 5, 1, 0), (NONE, 0, 0, 0, 0)] + [(NONE, 0, 0, 0, 0)] * 6)
-    s.send('W ' + cfg.hex()); s.run(400); s.take()
+    wr(s, cfg); s.take()
     s.send('Q'); s.run(700); s.take()
     press(s, 1, 80)
     check('bank + program: CC 0 = bank, then PC', s.take(), b'\xB2\x00\x01\xC2\x05')
@@ -198,7 +227,7 @@ def suite(elf, mcu, mhz):
     hx = blob(profile=1, channel=0, actions=[
         (NONE, 0, 0, 0, 0), (NONE, 0, 0, 0, 0), (NONE, 0, 0, 0, 0), (NONE, 0, 0, 0, 0),
         (CC, 0, 64, 127, 0), (HXTUNER, 0, 0, 0, 0), (TOGGLE, 0, 6, 127, 0), (TOGGLE, 0, 70, 0, 127)])
-    s.send('W ' + hx.hex()); s.run(400); s.send('Q'); s.run(1000)
+    wr(s, hx); s.send('Q'); s.run(1000)
     check('HX: start in scroll mode sets stomp footswitch mode', s.take().split(b'BYE\r\n')[-1], b'\xB0\x47\x00')
     press(s, 1, 100)
     check('HX scroll: UP = next preset', s.take(), b'\xB0\x48\x7F')
@@ -248,20 +277,20 @@ def suite(elf, mcu, mhz):
     # --- original two button MIDI Muppet HX: switches 3 and 4 are not read
     setup(s)
     two = blob(profile=1, flags=3 | 4, actions=[(NONE, 0, 0, 0, 0)] * 4 + [(CC, 0, 64, 127, 0)] * 4)
-    s.send('W ' + two.hex()); s.run(400); s.send('Q'); s.run(1000); s.take()
+    wr(s, two); s.send('Q'); s.run(1000); s.take()
     press(s, 3, 100); press(s, 4, 900)
     check('two switches: switches 3 and 4 are ignored', s.take(), b'')
     press(s, 2, 100)
     check('two switches: DN still works (looper record or previous preset)', s.take() in (b'\xB0\x3C\x7F', b'\xB0\x48\x00'), True)
     # --- LED: light while held, common anode LED (lit when the pin is LOW)
     # --- a setup saved by firmware 6 (version 1, 53 bytes) is kept by firmware 7
-    old = bytearray(blob(channel=3, actions=[(PC, 0, 9, 0, 0)] + [(NONE, 0, 0, 0, 0)] * 7)[:52])
-    old[2] = 1
-    old.append((0x5A + sum(old)) & 0xFF)
-    s.cmd('eepromwrite ' + old.hex()); s.reset(); s.run(2100); s.take()
+    acts = [(PC, 0, 9, 0, 0)] + [(NONE, 0, 0, 0, 0)] * 7
+    s.cmd('eepromwrite ' + old_blob(1, channel=3, actions=acts).hex()); s.reset(); s.run(2100); s.take()
     press(s, 1, 100)
-    check('old setup kept after the update: switch 1 sends PC 9 on channel 4', s.take(), b'\xC3\x09')
-    check('old setup converted and saved', s.eeprom(56), blob(channel=3, actions=[(PC, 0, 9, 0, 0)] + [(NONE, 0, 0, 0, 0)] * 7))
+    check('firmware 1-6 setup kept after the update: switch 1 sends PC 9 on channel 4', s.take(), b'\xC3\x09')
+    check('firmware 1-6 setup converted and saved', s.eeprom(180), blob(channel=3, actions=acts))
+    s.cmd('eepromwrite ' + old_blob(2, channel=3, actions=acts, bpm=97, clock=4).hex()); s.reset(); s.run(2100); s.take()
+    check('firmware 7 setup converted with its tempo and clock settings', s.eeprom(180), blob(channel=3, actions=acts, bpm=97, clock=4))
 
     # --- MIDI clock and tap tempo
     def ticks(ms):
@@ -269,7 +298,7 @@ def suite(elf, mcu, mhz):
     def tap(b, gap):
         s.pin(b, 0); s.run(50); s.pin(b, 1); s.run(gap - 50)
     setup(s)
-    s.send('W ' + blob(bpm=120, clock=1).hex()); s.run(400); s.send('Q'); s.run(900); s.take()
+    wr(s, blob(bpm=120, clock=1)); s.send('Q'); s.run(900); s.take()
     n = ticks(1000)
     check(f'clock from power-up at 120 BPM: 48 ticks a second (got {n})', 47 <= n <= 49, True)
     press(s, 1, 100)
@@ -278,7 +307,7 @@ def suite(elf, mcu, mhz):
     clk = blob(clock=2, bpm=100, actions=[(TAP, 0, 0, 0, 0), (NONE, 0, 0, 0, 0), (TEMPO, 0, 90, 0, 0), (NONE, 0, 0, 0, 0),
                                           (CLOCK, 0, 0, 0, 0), (NONE, 0, 0, 0, 0), (TEMPO, 0, 200 & 127, 200 >> 7, 0), (NONE, 0, 0, 0, 0)])
     setup(s)
-    s.send('W ' + clk.hex()); s.run(400); s.send('Q'); s.run(900); s.take()
+    wr(s, clk); s.send('Q'); s.run(900); s.take()
     check('clock off from power-up: nothing sent', s.run(500), b'')
     s.take()
     for _ in range(4): tap(1, 500)
@@ -307,13 +336,61 @@ def suite(elf, mcu, mhz):
     check(f'set tempo 200 BPM (over 127): 80 ticks a second (got {n})', 79 <= n <= 81, True)
     bad = bytearray(blob(bpm=20)); 
     setup(s)
-    s.send('W ' + bad.hex()); s.run(300)
+    wr(s, bad)
     check('tempo below 30 BPM is refused', s.take().strip().split(b'\r\n')[-1], b'ERR invalid')
+    s.send('Q'); s.run(900); s.take()
+
+    # --- pages and several commands per press
+    N = (NONE, 0, 0, 0, 0)
+    pg1 = [[(PC, 0, 1, 0, 0), (PC, 2, 2, 0, 0), (TEMPO, 0, 100, 0, 0)], [N],   # switch 1: three pedals at once
+           [(CC, 0, 7, 127, 0)], [N],                                          # switch 2
+           [(TOGGLE, 0, 30, 127, 0)], [N], [N], [N]]                           # switch 3: toggle on page 1
+    pg2 = [[(CC, 0, 20, 127, 0)], [N],
+           [(PAGE, 0, 0, 0, 0)], [N],                                          # switch 2: back to page 1
+           [(TOGGLE, 0, 30, 127, 0)], [N], [N], [N]]
+    setup(s)
+    wr(s, blob(pages=[pg1, pg2])); s.send('Q'); s.run(900); s.take()
+    noclock = lambda t: bytes(x for x in t if x not in (0xF8, 0xFA, 0xFC))
+    s.pin(1, 0); s.run(30)
+    check('with pages, a switch that acts on press waits for its neighbour', noclock(s.take()), b'')
+    s.run(70); s.pin(1, 1); s.run(60)
+    check('one press sends three commands: PC 1, PC 2 on channel 2, tempo', noclock(s.take()), b'\xC0\x01\xC1\x02')
+    n = ticks(1000)
+    check(f'... and the tempo command started the clock at 100 BPM (got {n})', 39 <= n <= 41, True)
+    s.pin(2, 0); s.run(35); s.pin(2, 1); s.run(80)
+    check('a quick tap shorter than the wait still sends', noclock(s.take()), b'\xB0\x07\x7F')
+    press(s, 3, 50)
+    check('toggle on page 1: first value', noclock(s.take()), b'\xB0\x1E\x7F')
+    s.pin(1, 0); s.run(20); s.pin(2, 0); s.run(600); s.pin(1, 1); s.pin(2, 1); s.run(100)
+    check('holding switches 1+2 sends nothing', noclock(s.take()), b'')
+    press(s, 1, 100)
+    check('... and goes to page 2', noclock(s.take()), b'\xB0\x14\x7F')
+    press(s, 3, 50)
+    check('toggles are kept per page (page 2 starts fresh)', noclock(s.take()), b'\xB0\x1E\x7F')
+    press(s, 2, 100)
+    press(s, 1, 100)
+    check('a Go to page command goes back to page 1', noclock(s.take()), b'\xC0\x01\xC1\x02')
+    press(s, 3, 50)
+    check('page 1 toggle remembered its state', noclock(s.take()), b'\xB0\x1E\x00')
+    s.pin(4, 0); s.run(20); s.pin(3, 0); s.run(600); s.pin(3, 1); s.pin(4, 1); s.run(100)
+    check('holding switches 3+4 sends nothing', noclock(s.take()), b'')
+    press(s, 1, 100)
+    check('... and goes to the previous page (wraps to page 2)', noclock(s.take()), b'\xB0\x14\x7F')
+    s.pin(1, 0); s.run(20); s.pin(2, 0); s.run(200); s.pin(1, 1); s.pin(2, 1); s.run(100)
+    press(s, 1, 100)
+    check('a short touch of both switches does not change the page', noclock(s.take()), b'\xB0\x14\x7F')
+    s.reset(); s.run(2100); s.take()
+    press(s, 1, 100)
+    check('the pedal starts on page 1', noclock(s.take()), b'\xC0\x01\xC1\x02')
+    setup(s)
+    wr(s, blob(pages=[pg1, pg2, pg1, pg2]))
+    r = s.take().split(b'\r\n')[-2]
+    check('four pages: ' + ('refused on the ATmega168 (512 byte EEPROM)' if '168' in mcu else 'accepted'), r, b'ERR invalid' if '168' in mcu else b'OK')
     s.send('Q'); s.run(900); s.take()
 
     def led_setup(flags, red=255):
         setup(s)
-        s.send('W ' + blob(flags=flags, red=red).hex()); s.run(400); s.send('Q'); s.run(900); s.take()
+        wr(s, blob(flags=flags, red=red)); s.send('Q'); s.run(900); s.take()
     led_setup(0x10)                       # hold mode, common cathode
     check('hold LED: off when idle (no start-up blinks)', s.green(), 0)
     s.pin(1, 0); s.run(100)

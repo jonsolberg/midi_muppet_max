@@ -269,10 +269,11 @@ async function waitText(sel, re, ms) {
   check('saves to the pedal: ' + sm, /✓/.test(sm), sm);
   if (process.env.DUMPLOG) console.log('status=', await text('#statusText').catch(e=>e.message), 'saveDisabled=', await page.$eval('#btnSave', e => e.disabled), 'LOG:', await page.evaluate(() => LOG.slice(-30).join('\n')), 'errors', errors);
   const want = await page.evaluate(() => Array.from(__mm.encode(__mm.state.cfg), b => b.toString(16).padStart(2, '0')).join('').toUpperCase());
-  const ee = await simQuery('eeprom 56', 'EE ');
+  const ee = await simQuery('eeprom ' + want.length / 2, 'EE ');
   check('pedal EEPROM matches the editor', ee === want, `\n ee   ${ee}\n want ${want}`);
+  const cmd = (press, k = 0) => want.slice(2 * (20 + press * 20 + k * 5), 2 * (20 + press * 20 + k * 5) + 10);
   check('switch 1 short = CC 64/127, long = next 0..98, switch 3 long = toggle CC80 ch10',
-    want.slice(24, 34) === '0200407F00' && want.slice(34, 44) === '0500006200' && want.slice(74, 84) === '030A507F00', want);
+    cmd(0) === '0200407F00' && cmd(1) === '0500006200' && cmd(5) === '030A507F00', want);
   await page.screenshot({path: `${SHOTS}/${tag}-3-edited.png`, fullPage: true});
 
   // 5. HX template
@@ -305,8 +306,8 @@ async function waitText(sel, re, ms) {
   await page.$eval('#bpm', e => { e.value = '100'; e.dispatchEvent(new Event('change')); });
   await page.click('#btnSave');
   check('clock setup saved', /✓/.test(await waitText('#pedalMsg', /✓|failed/, 15000)));
-  const eec = await simQuery('eeprom 56', 'EE ');
-  check('pedal stores tap tempo and 100 BPM', eec.slice(24, 26) === '09' && eec.slice(104, 110) === '640000', eec);
+  const eec = await simQuery('eeprom 180', 'EE ');
+  check('pedal stores tap tempo and 100 BPM', eec.slice(40, 42) === '09' && eec.slice(24, 30) === '640000', eec);
   txLog = [];
   await page.click('#btnDisconnect'); await sleep(800);
   pending.push('baud 31250');
@@ -320,7 +321,38 @@ async function waitText(sel, re, ms) {
 
   // 7. export / import round trip
   const exported = await page.evaluate(() => JSON.stringify({format: 'midi-muppet-max', setup: Array.from(__mm.encode(__mm.state.cfg), b => b.toString(16).padStart(2, '0')).join('')}));
-  check('export format is plain JSON', JSON.parse(exported).setup.length === 112);
+  check('export format is plain JSON', JSON.parse(exported).setup.length === 360);
+
+  // 7a. three pedals on three pages: songs, effects, looper
+  await page.select('#template', 'board3'); await page.click('#btnTemplate');
+  check('three-pedal setup has three page tabs', (await page.$$eval('#pageBar .tab[data-p]', l => l.length)) === 3);
+  await page.click('#legend li[data-b="0"]');
+  check('song 1 shows four commands on one press', (await page.$$eval('.press[data-slot="0"] .cmd', l => l.length)) === 4);
+  check('song 1 commands go to the MD-200, TimeLine, RC-500 and the clock',
+    (await page.$$eval('.press[data-slot="0"] select[data-dev]', l => l.map(e => e.value).join())) === 'md200,timeline,rc500,clock');
+  check('a fifth command can not be added', (await page.$('.press[data-slot="0"] [data-add]')) === null);
+  await page.click('#pageBar .tab[data-p="2"]');
+  check('page 3 shows the RC-500 looper', /Current track rec\/play/.test(await text('#legend')), await text('#legend'));
+  await page.click('#pageBar .tab[data-p="0"]');
+  await page.click('#btnSave');
+  check('three-page setup saved', /✓/.test(await waitText('#pedalMsg', /✓|failed/, 30000)), await text('#pedalMsg'));
+  const want3 = await page.evaluate(() => Array.from(__mm.encode(__mm.state.cfg), b => b.toString(16).padStart(2, '0')).join('').toUpperCase());
+  check('pedal EEPROM holds all three pages', (await simQuery('eeprom 500', 'EE ')) === want3 && want3.length === 1000);
+  txLog = [];
+  await page.click('#btnDisconnect'); await sleep(800);
+  pending.push('baud 31250');
+  await sleep(1500); txLog = [];
+  pending.push('pin 1 0'); await sleep(150); pending.push('pin 1 1'); await sleep(300);
+  const song1 = txLog.join('').replace(/F8|FA|FC/g, '');
+  check('switch 1 on page 1: MD-200 memory 1, TimeLine 00A, RC-500 memory 1', song1 === 'C001B10000C100C200', song1);
+  pending.push('pin 1 0'); await sleep(30); pending.push('pin 2 0'); await sleep(700); pending.push('pin 1 1'); pending.push('pin 2 1'); await sleep(300);
+  txLog = [];
+  pending.push('pin 2 0'); await sleep(150); pending.push('pin 2 1'); await sleep(300);
+  const fx = txLog.join('').replace(/F8|FA|FC/g, '');
+  check('hold 1+2, then switch 2 on page 2: MD-200 effect on/off', fx === 'B01B00', fx);
+  await page.click('#btnConnect');
+  check('reconnects after the page test', (await waitText('#statusText', /^Connected|Not connected/, 20000)) === 'Connected');
+  check('reads three pages back', (await page.$$eval('#pageBar .tab[data-p]', l => l.length)) === 3);
 
   // 7b. original two button MIDI Muppet HX
   await page.select('#template', 'original'); await page.click('#btnTemplate');

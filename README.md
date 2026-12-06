@@ -70,6 +70,7 @@ command**; the command list changes with the pedal:
 | Strymon TimeLine (not MX) | Preset 00A–99B, next/previous preset, bypass, tap tempo, A and B footswitches, infinite repeats, looper (record, play, stop, undo, redo, reverse, half speed) |
 | Wampler Terraform | Preset, next/previous preset, bypass, tap tempo, effect, rotary fast/slow, routing |
 | MIDI clock – all pedals | Tap tempo, MIDI clock on/off, set tempo (30–300 BPM) |
+| Pages (MIDI Muppet Max) | Go to page 1–4, next page, previous page |
 
 The commands follow each maker's official MIDI documentation:
 
@@ -120,8 +121,27 @@ you want the clock to override the preset tempos). On BOSS 200-series pedals suc
 RC-500, set the MIDI sync/clock setting to *AUTO* or *MIDI*. The RC-500 stretches loops that are already
 recorded when the tempo changes, so set its sync to *INTERNAL* if you don't want that.
 
-A setup saved by an older firmware is kept when you install firmware 7: the pedal converts it and adds the
-clock settings (120 BPM, clock off).
+A setup saved by an older firmware is kept when you install firmware 7 or newer: the pedal converts it and
+adds the clock settings (120 BPM, clock off).
+
+### Pages and several commands per press
+
+From firmware 8 a press can send **up to four commands**, in order – for example a song change that selects a
+memory on one pedal, a preset on another and sets the tempo, all with one stomp. Click *+ Add a command* under
+a press and give each command its own pedal and MIDI channel.
+
+And the switches can have **pages**: up to four on an ATmega328P and three on an ATmega168 (its EEPROM is half
+the size), each with its own eight presses. Add pages with the tabs above the pedal picture. On the pedal:
+
+- **hold switches 1 and 2** together for the next page, **3 and 4** for the previous one (both wrap around);
+- the LED flashes **yellow once per page number** – once for page 1, twice for page 2 …;
+- *Go to page*, *Next page* and *Previous page* commands change page from any press;
+- the pedal always starts on page 1, and CC toggles remember their state on each page.
+
+So that stepping on two switches together doesn't send the first one's command, a switch that acts on press
+waits 60 ms for its neighbour when the setup has more than one page. Switches with a long press already wait
+until you lift your foot, and a short touch of both switches (under 0.4 s) does nothing. The HX Stomp profile
+keeps its own modes and has no pages.
 
 ### Ready-made setups
 
@@ -137,6 +157,20 @@ One setup per pedal, for the four button MIDI Muppet Max:
 | Wampler Terraform | next preset · previous preset (preset 1) · tap (rotary speed) · bypass |
 
 There is also *MIDI Muppet HX (two buttons) – as it came*, and an empty setup for any other MIDI device.
+
+**MD-200 + TimeLine + RC-500** uses three pedals on one MIDI cable – the MD-200 on channel 1, the TimeLine on
+channel 2 and the RC-500 on channel 3 – with the MIDI clock running at 120 BPM and the LED blinking the beat:
+
+| Page | Switch 1 | Switch 2 | Switch 3 | Switch 4 |
+|---|---|---|---|---|
+| 1 Songs | song 1 (song 5) | song 2 (song 6) | song 3 (song 7) | song 4 (song 8) |
+| 2 Effects | tap tempo (clock on/off) | MD-200 on/off (Manual) | TimeLine bypass (infinite repeats) | MD-200 and TimeLine on/off together |
+| 3 Looper | RC-500 rec/play current track | track select | undo/redo | start all tracks |
+
+A song sets the MD-200 to memory *n*, the TimeLine to a preset (song 1 = 00A, song 2 = 00B …), the RC-500 to
+memory *n* and the tempo – change them to your own in the editor. On the pedals: set their MIDI channels, turn
+on CC IN on the MD-200 and set its sync to MIDI clock, and in each RC-500 memory you use set ASSIGN 1–4 to
+SOURCE CC 5, 6, 7 and 9 (SRC MODE MOMENT) with TARGET CUR REC/PLY, TRK SELECT, UNDO/REDO and ALL START.
 
 ### LED
 
@@ -320,8 +354,9 @@ plain text and is described at the top of the sketch.
 `tests/` runs the real compiled firmware in the [simavr](https://github.com/buserror/simavr) AVR simulator:
 
 - `test_firmware.py` checks the setup protocol, every action type, short/long press timing, all
-  HX Stomp modes, the two switch mode, the LED options, MIDI clock and tap tempo timing, and that a setup from
-  an older firmware survives the update, on ATmega168 and ATmega328P, at 16 and 8 MHz.
+  HX Stomp modes, the two switch mode, the LED options, MIDI clock and tap tempo timing, pages and page
+  chords, several commands per press, and that setups from older firmware survive the update, on ATmega168 and
+  ATmega328P, at 16 and 8 MHz.
 - `e2e.js` opens the editor in headless Chrome with a simulated serial port (or, with `USB_CH340=1`, a
   simulated CH340 over WebUSB, as on Android) wired to the simulated pedal. With `ANDROID_APP=1` the same CH340 sits behind a
   simulated Android app bridge (`window.AndroidUsb`), so the app's USB layer

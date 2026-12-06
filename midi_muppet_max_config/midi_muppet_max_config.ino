@@ -84,9 +84,12 @@
 
   Setup protocol (text lines, newline terminated)
   -----------------------------------------------
-  MM?          -> MM4 <firmware version> <168|328> <config size> <MHz>
-  R            -> C <config as hex>
-  W <hex>      -> OK | ERR <reason>   (saves to EEPROM)
+  MM?          -> MM4 <firmware version> <168|328> <header size> <MHz> <max pages>
+  R            -> C <setup as hex: header + pages>
+  W <addr> <hex>  -> OK | ERR <reason>  (writes up to 32 bytes of the setup to
+                                         EEPROM, addr = byte offset in 4 hex digits)
+  S            -> OK | ERR invalid    (checks the written setup and starts using it;
+                                       an invalid setup is replaced by the defaults)
   D            -> OK                  (back to defaults)
   L <1|2>      -> OK                  (flash green / red)
   Q            -> BYE                 (leave setup mode, start as foot switch)
@@ -100,8 +103,24 @@
              (scroll, footswitch, snapshot, looper and tuner modes, hold
              both to change mode); buttons 3 and 4 use their actions.
 
-  Actions (5 bytes: type, channel, a, b, c; channel 0 = the global one)
-  -------
+  Setup layout (EEPROM from address 0)
+  ------------
+  Header, 20 bytes: 'M' '4' version profile channel flags brightness long-press
+  position[4] tempo(2) clock-flags pages checksum(2) 0 0. Then one block of 160
+  bytes per page: 8 presses (switch 1 short, 1 long, 2 short …) of 4 commands
+  each. The checksum is the 16-bit sum of 0x5A5A and every other byte of the
+  header and the pages in use. Setups from firmware 1–7 are converted at start-up.
+
+  Pages
+  -----
+  With more than one page, holding switches 1 and 2 together goes to the next
+  page and holding 3 and 4 to the previous one (the LED flashes yellow once per
+  page number). A switch that acts on press waits 60 ms for its neighbour, so
+  that stepping on both doesn't send its command first. Page commands go to a
+  page from any press. The pedal starts on page 1.
+
+  Commands (5 bytes: type, channel, a, b, c; channel 0 = the global one)
+  --------
   0 none
   1 Program Change       a = program
   2 Control Change       a = controller, b = value
@@ -118,6 +137,8 @@
                          (and starts the clock if it is stopped)
  10 MIDI clock on/off    starts or stops sending MIDI clock
  11 Set tempo            a + b * 128 = tempo in BPM (and starts the clock)
+ 12 Go to page           a = page (0 = page 1)
+ 13 Next page / 14 Previous page (wraps around)
 
   MIDI clock
   ----------
@@ -131,7 +152,7 @@
 
 #include <EEPROM.h>
 
-#define FW_VERSION 7
+#define FW_VERSION 8
 
 // ---------------------------------------------------------------- pins
 const uint8_t BTN_PINS[4] = {2, 3, 6, 8};
@@ -140,12 +161,16 @@ const uint8_t BTN_PINS[4] = {2, 3, 6, 8};
 
 // ---------------------------------------------------------------- config
 #define CFG_ADDR      0
-#define CFG_SIZE      56
-#define CFG_VERSION   2
-#define HX_MODE_ADDR  100   // last HX Stomp mode, kept between power-ups
+#define CFG_SIZE      20          // the header, kept in RAM; the pages are read from EEPROM
+#define CFG_VERSION   3
+#define PAGE_SIZE     160         // 8 presses x 4 commands x 5 bytes
+#define PRESS_SIZE    20
+#define CMDS          4
+#define HX_MODE_ADDR  E2END       // last HX Stomp mode, kept between power-ups
+#define MAX_PAGES     ((E2END + 1 - CFG_SIZE - 1) / PAGE_SIZE > 4 ? 4 : (E2END + 1 - CFG_SIZE - 1) / PAGE_SIZE)
 
 enum { P_MAGIC0 = 0, P_MAGIC1, P_VERSION, P_PROFILE, P_CHANNEL, P_FLAGS,
-       P_RED, P_LONG, P_POS, P_ACTIONS = 12, P_BPM_LO = 52, P_BPM_HI, P_CLOCK, P_CHECKSUM };
+       P_RED, P_LONG, P_POS, P_BPM_LO = 12, P_BPM_HI, P_CLOCK, P_PAGES, P_SUM_LO, P_SUM_HI };
 
 #define PROFILE_GENERIC 0
 #define PROFILE_HX      1
@@ -164,7 +189,7 @@ enum { P_MAGIC0 = 0, P_MAGIC1, P_VERSION, P_PROFILE, P_CHANNEL, P_FLAGS,
 #define BPM_MAX 300
 
 enum { A_NONE = 0, A_PC, A_CC, A_CC_TOGGLE, A_CC_MOMENTARY, A_PC_NEXT, A_PC_PREV, A_HX_TUNER, A_PC_BANK,
-       A_TAP, A_CLOCK, A_TEMPO };
+       A_TAP, A_CLOCK, A_TEMPO, A_PAGE, A_PAGE_NEXT, A_PAGE_PREV };
 
 uint8_t cfg[CFG_SIZE];
 
@@ -174,65 +199,108 @@ modes_t MODE, LAST_MODE, MODE_BEFORE_SNAPSHOT;
 enum lmodes_t {PLAY, RECORD, OVERDUB, STOP};
 lmodes_t LPR_MODE = STOP;
 
-// one action slot per button and press: slot = button * 2 + (0 short, 1 long)
-uint8_t *action(uint8_t slot) { return &cfg[P_ACTIONS + slot * 5]; }
+uint8_t page = 0;                       // the page in use (0 = page 1)
+uint8_t pages() { return cfg[P_PAGES]; }
 
-uint8_t checksum(const uint8_t *c) {
-  uint8_t s = 0x5A;
-  for (uint8_t i = 0; i < P_CHECKSUM; i++) s += c[i];
+// A command: press = button * 2 + (0 short, 1 long), cmd 0-3
+uint16_t cmdAddr(uint8_t pg, uint8_t press, uint8_t cmd) {
+  return CFG_SIZE + pg * PAGE_SIZE + press * PRESS_SIZE + cmd * 5;
+}
+void readCmd(uint8_t pg, uint8_t press, uint8_t cmd, uint8_t *p) {
+  uint16_t a = cmdAddr(pg, press, cmd);
+  for (uint8_t i = 0; i < 5; i++) p[i] = EEPROM.read(a + i);
+}
+uint8_t cmdType(uint8_t press, uint8_t cmd) { return EEPROM.read(cmdAddr(page, press, cmd)); }
+
+uint16_t setupSize(const uint8_t *c) { return CFG_SIZE + c[P_PAGES] * PAGE_SIZE; }
+
+// 16-bit sum over the header (without the checksum) and the pages, as stored in EEPROM
+uint16_t checksum(const uint8_t *c) {
+  uint16_t s = 0x5A5A;
+  for (uint8_t i = 0; i < CFG_SIZE; i++) if (i != P_SUM_LO && i != P_SUM_HI) s += c[i];
+  for (uint16_t a = CFG_SIZE; a < setupSize(c); a++) s += EEPROM.read(CFG_ADDR + a);
   return s;
-}
-
-void setAction(uint8_t slot, uint8_t type, uint8_t ch, uint8_t a, uint8_t b, uint8_t c) {
-  uint8_t *p = action(slot);
-  p[0] = type; p[1] = ch; p[2] = a; p[3] = b; p[4] = c;
-}
-
-// Defaults: the same presets as the RC-500 / Terraform sketches
-void defaultConfig() {
-  memset(cfg, 0, CFG_SIZE);
-  cfg[P_MAGIC0] = 'M'; cfg[P_MAGIC1] = '4'; cfg[P_VERSION] = CFG_VERSION;
-  cfg[P_PROFILE] = PROFILE_GENERIC;
-  cfg[P_CHANNEL] = 0;
-  cfg[P_FLAGS] = FLAG_LED_FEEDBACK | FLAG_HX_LOOPER;
-  cfg[P_RED] = 64;
-  cfg[P_LONG] = 80;  // 800 ms
-  cfg[P_BPM_LO] = 120; cfg[P_BPM_HI] = 0;   // 120 BPM, clock off
-  for (uint8_t i = 0; i < 4; i++) cfg[P_POS + i] = 3 - i;   // top row 4 3, bottom row 2 1 (editor picture only)
-  const uint8_t progs[4][2] = {{1, 5}, {0, 4}, {3, 7}, {2, 6}};
-  for (uint8_t b = 0; b < 4; b++) {
-    setAction(b * 2, A_PC, 0, progs[b][0], 0, 0);
-    setAction(b * 2 + 1, A_PC, 0, progs[b][1], 0, 0);
-  }
-  cfg[P_CHECKSUM] = checksum(cfg);
 }
 
 uint16_t cfgBpm(const uint8_t *c) { return c[P_BPM_LO] | (c[P_BPM_HI] << 8); }
 
 bool configValid(const uint8_t *c) {
+  uint16_t sum = checksum(c);
   return c[P_MAGIC0] == 'M' && c[P_MAGIC1] == '4' && c[P_VERSION] == CFG_VERSION &&
-         c[P_CHANNEL] <= 15 && c[P_PROFILE] <= PROFILE_HX &&
-         cfgBpm(c) >= BPM_MIN && cfgBpm(c) <= BPM_MAX && c[P_CHECKSUM] == checksum(c);
+         c[P_CHANNEL] <= 15 && c[P_PROFILE] <= PROFILE_HX && c[P_PAGES] >= 1 && c[P_PAGES] <= MAX_PAGES &&
+         cfgBpm(c) >= BPM_MIN && cfgBpm(c) <= BPM_MAX &&
+         c[P_SUM_LO] == (sum & 0xFF) && c[P_SUM_HI] == (sum >> 8);
+}
+
+void saveHeader() {
+  uint16_t sum = checksum(cfg);
+  cfg[P_SUM_LO] = sum & 0xFF; cfg[P_SUM_HI] = sum >> 8;
+  for (uint8_t i = 0; i < CFG_SIZE; i++) EEPROM.update(CFG_ADDR + i, cfg[i]);
+}
+
+void writeCmd(uint8_t pg, uint8_t press, uint8_t cmd, uint8_t type, uint8_t ch, uint8_t a, uint8_t b, uint8_t c) {
+  uint16_t ad = cmdAddr(pg, press, cmd);
+  const uint8_t v[5] = {type, ch, a, b, c};
+  for (uint8_t i = 0; i < 5; i++) EEPROM.update(ad + i, v[i]);
+}
+
+void clearPage(uint8_t pg) {
+  for (uint8_t i = 0; i < PAGE_SIZE; i++) EEPROM.update(CFG_ADDR + CFG_SIZE + pg * PAGE_SIZE + i, 0);
+}
+
+void baseHeader() {
+  memset(cfg, 0, CFG_SIZE);
+  cfg[P_MAGIC0] = 'M'; cfg[P_MAGIC1] = '4'; cfg[P_VERSION] = CFG_VERSION;
+  cfg[P_PROFILE] = PROFILE_GENERIC;
+  cfg[P_FLAGS] = FLAG_LED_FEEDBACK | FLAG_HX_LOOPER;
+  cfg[P_RED] = 64;
+  cfg[P_LONG] = 80;  // 800 ms
+  cfg[P_BPM_LO] = 120;                    // 120 BPM, clock off
+  cfg[P_PAGES] = 1;
+  for (uint8_t i = 0; i < 4; i++) cfg[P_POS + i] = 3 - i;   // top row 4 3, bottom row 2 1 (editor picture only)
+}
+
+// Defaults: the same presets as the RC-500 / Terraform sketches, one page
+void defaultConfig() {
+  baseHeader();
+  clearPage(0);
+  const uint8_t progs[4][2] = {{1, 5}, {0, 4}, {3, 7}, {2, 6}};
+  for (uint8_t b = 0; b < 4; b++) {
+    writeCmd(0, b * 2, 0, A_PC, 0, progs[b][0], 0, 0);
+    writeCmd(0, b * 2 + 1, 0, A_PC, 0, progs[b][1], 0, 0);
+  }
+  saveHeader();
+}
+
+// A setup saved by firmware 1-6 (version 1, 53 bytes) or 7 (version 2, 56 bytes):
+// one command per press at bytes 12-51. It becomes page 1, with the clock settings
+// of version 2 (or 120 BPM, clock off), and the HX Stomp mode moves to its new place.
+bool convertOldSetup() {
+  uint8_t old[56];
+  for (uint8_t i = 0; i < 56; i++) old[i] = EEPROM.read(CFG_ADDR + i);
+  if (old[0] != 'M' || old[1] != '4' || (old[2] != 1 && old[2] != 2)) return false;
+  uint8_t n = old[2] == 1 ? 52 : 55, s = 0x5A;
+  for (uint8_t i = 0; i < n; i++) s += old[i];
+  if (old[n] != s) return false;
+  uint8_t hxMode = EEPROM.read(100);
+  baseHeader();
+  memcpy(cfg + P_PROFILE, old + 3, 9);          // profile, channel, flags, brightness, long press, positions
+  if (old[2] == 2) { cfg[P_BPM_LO] = old[52]; cfg[P_BPM_HI] = old[53]; cfg[P_CLOCK] = old[54]; }
+  clearPage(0);
+  for (uint8_t press = 0; press < 8; press++) {
+    const uint8_t *a = old + 12 + press * 5;
+    writeCmd(0, press, 0, a[0], a[1], a[2], a[3], a[4]);
+  }
+  EEPROM.update(HX_MODE_ADDR, hxMode);
+  saveHeader();
+  return configValid(cfg);
 }
 
 void loadConfig() {
   for (uint8_t i = 0; i < CFG_SIZE; i++) cfg[i] = EEPROM.read(CFG_ADDR + i);
   if (configValid(cfg)) return;
-  // A setup saved by firmware 1–6 (version 1, 53 bytes, checksum at byte 52):
-  // keep it, add the MIDI clock settings (120 BPM, clock off) and save it in the new format.
-  uint8_t s = 0x5A;
-  for (uint8_t i = 0; i < 52; i++) s += cfg[i];
-  if (cfg[P_MAGIC0] == 'M' && cfg[P_MAGIC1] == '4' && cfg[P_VERSION] == 1 && cfg[52] == s) {
-    cfg[P_VERSION] = CFG_VERSION;
-    cfg[P_BPM_LO] = 120; cfg[P_BPM_HI] = 0; cfg[P_CLOCK] = 0;
-    cfg[P_CHECKSUM] = checksum(cfg);
-    if (configValid(cfg)) { saveConfig(); return; }
-  }
+  if (convertOldSetup()) return;
   defaultConfig();
-}
-
-void saveConfig() {
-  for (uint8_t i = 0; i < CFG_SIZE; i++) EEPROM.update(CFG_ADDR + i, cfg[i]);
 }
 
 // ---------------------------------------------------------------- MIDI
@@ -331,6 +399,7 @@ void wait(uint16_t ms) {
 uint8_t flashLed = 0, flashLeft = 0;     // flashLeft counts on+off halves
 unsigned long flashNext = 0;
 #define FLASH_MS 70
+#define LED_BOTH 0xFF                   // yellow: both colours
 
 // LED levels are 0 (off) to 255 (full). Red (D5) is dimmed with hardware PWM;
 // green (D4) has no PWM pin, so Timer2 switches it in software (about 490 Hz).
@@ -408,7 +477,9 @@ void updateFlash() {
   bool on = (flashLeft % 2) == 0;
   ledGreen(false); ledRed(false);
   if (on) {
-    if (flashLed == LED_RED) ledRed(true); else ledGreen(true);
+    if (flashLed == LED_RED) ledRed(true);
+    else if (flashLed == LED_BOTH) { ledRed(true); ledGreen(true); }
+    else ledGreen(true);
   }
   flashLeft--;
   flashNext = millis() + FLASH_MS;
@@ -433,6 +504,9 @@ struct Button {
   unsigned long changed;
   unsigned long downAt;
   bool longDone;        // long press already handled (or skipped) for this press
+  bool pending;         // acts on press, waiting CHORD_WAIT_MS for its neighbour
+  bool chord;           // part of a page chord: does nothing on its own
+  bool chordDone;       // the chord already changed the page
 };
 Button btn[4];
 
@@ -461,7 +535,7 @@ void readButtons() {
     if (raw != b.raw) { b.raw = raw; b.changed = now; }
     if (raw != b.down && now - b.changed >= DEBOUNCE_MS) {
       b.down = raw;
-      if (raw) { b.downAt = now; b.longDone = false; onDown(i); }
+      if (raw) { b.downAt = now; b.longDone = false; b.pending = b.chord = b.chordDone = false; onDown(i); }
       else onUp(i);
     }
     if (b.down && !b.longDone && now - b.downAt >= longMs()) {
@@ -472,88 +546,154 @@ void readButtons() {
 }
 
 // ---------------------------------------------------------------- actions
-uint8_t program = 0;            // last program sent, for next/previous
-bool toggled[8];                // state of CC toggle actions
+uint8_t program[16];            // last program sent on each MIDI channel, for next/previous
+uint8_t toggled[16];            // state of CC toggle commands: one bit per page, press and command
+bool flashedThisPress;          // only the first command of a press flashes the LED
 
 void hxToggleTuner();
 
-// Runs an action. 'released' is true when a momentary button goes up.
-void runAction(uint8_t slot, bool released) {
-  uint8_t *p = action(slot);
+bool toggleBit(uint8_t pg, uint8_t press, uint8_t cmd) {
+  uint8_t i = (pg * 8 + press) * CMDS + cmd;
+  toggled[i >> 3] ^= _BV(i & 7);
+  return toggled[i >> 3] & _BV(i & 7);
+}
+
+void feedback(uint8_t led, uint8_t times) {
+  if (flashedThisPress) return;
+  flashedThisPress = true;
+  flash(led, times);
+}
+
+void setPage(uint8_t p) {
+  page = p % pages();
+  flashedThisPress = false;
+  feedback(LED_BOTH, page + 1);          // yellow, once per page number
+}
+
+// Runs one command. 'released' is true when a momentary switch goes up.
+void runCmd(uint8_t pg, uint8_t press, uint8_t cmd, const uint8_t *p, bool released) {
   uint8_t ch = p[1] ? p[1] - 1 : globalCh();
-  uint8_t led = (slot & 1) ? LED_RED : LED_GRN;
+  uint8_t led = (press & 1) ? LED_RED : LED_GRN;
+  uint8_t &prog = program[ch];
 
   switch (p[0]) {
     case A_PC:
-      program = p[2];
-      midiProgChange(ch, program);
-      flash(led, pcFlashes(program));
+      prog = p[2];
+      midiProgChange(ch, prog);
+      feedback(led, pcFlashes(prog));
       break;
     case A_PC_BANK:
       midiCtrlChange(ch, 0, p[3]);      // bank select first, then the program
-      program = p[2];
-      midiProgChange(ch, program);
-      flash(led, pcFlashes(program));
+      prog = p[2];
+      midiProgChange(ch, prog);
+      feedback(led, pcFlashes(prog));
       break;
     case A_CC:
       midiCtrlChange(ch, p[2], p[3]);
-      flash(led, 1);
+      feedback(led, 1);
       break;
-    case A_CC_TOGGLE:
-      toggled[slot] = !toggled[slot];
-      midiCtrlChange(ch, p[2], toggled[slot] ? p[3] : p[4]);
-      flash(toggled[slot] ? LED_GRN : LED_RED, 1);
+    case A_CC_TOGGLE: {
+      bool on = toggleBit(pg, press, cmd);
+      midiCtrlChange(ch, p[2], on ? p[3] : p[4]);
+      feedback(on ? LED_GRN : LED_RED, 1);
       break;
+    }
     case A_CC_MOMENTARY:
       midiCtrlChange(ch, p[2], released ? p[4] : p[3]);
-      if (!released) flash(led, 1);
+      if (!released) feedback(led, 1);
       break;
     case A_PC_NEXT:
     case A_PC_PREV: {
       uint8_t lo = min(p[2], p[3]), hi = max(p[2], p[3]);
-      if (program < lo || program > hi) program = (p[0] == A_PC_NEXT) ? lo : hi;
-      else if (p[0] == A_PC_NEXT) program = (program >= hi) ? lo : program + 1;
-      else program = (program <= lo) ? hi : program - 1;
-      midiProgChange(ch, program);
-      flash(led, pcFlashes(program));
+      if (prog < lo || prog > hi) prog = (p[0] == A_PC_NEXT) ? lo : hi;
+      else if (p[0] == A_PC_NEXT) prog = (prog >= hi) ? lo : prog + 1;
+      else prog = (prog <= lo) ? hi : prog - 1;
+      midiProgChange(ch, prog);
+      feedback(led, pcFlashes(prog));
       break;
     }
     case A_HX_TUNER:
       if (cfg[P_PROFILE] == PROFILE_HX) hxToggleTuner();
-      else { midiCtrlChange(ch, 68, 0); flash(led, 2); }
+      else { midiCtrlChange(ch, 68, 0); feedback(led, 2); }
       break;
     case A_TAP:
       tapTempo();
-      flash(LED_GRN, 1);
+      feedback(LED_GRN, 1);
       break;
     case A_CLOCK:
-      if (clockRunning) { clockStop(); flash(LED_RED, 1); }
-      else { clockStart(); flash(LED_GRN, 1); }
+      if (clockRunning) { clockStop(); feedback(LED_RED, 1); }
+      else { clockStart(); feedback(LED_GRN, 1); }
       break;
     case A_TEMPO:
       setTempo(p[2] | (p[3] << 7));
       if (!clockRunning) clockStart();
       restartBeat();
-      flash(led, 1);
+      feedback(led, 1);
       break;
+    case A_PAGE:      setPage(p[2]); break;
+    case A_PAGE_NEXT: setPage(page + 1); break;
+    case A_PAGE_PREV: setPage(page + pages() - 1); break;
   }
 }
 
-bool isMomentary(uint8_t b) { return action(b * 2)[0] == A_CC_MOMENTARY; }
-bool hasLong(uint8_t b) { return !isMomentary(b) && action(b * 2 + 1)[0] != A_NONE; }
+// Runs every command of a press, in order. A page command changes the page for
+// the switches, but the rest of this press still comes from the page it started on.
+void runAction(uint8_t press, bool released) {
+  uint8_t pg = page, p[5];
+  flashedThisPress = false;
+  for (uint8_t cmd = 0; cmd < CMDS; cmd++) {
+    readCmd(pg, press, cmd, p);
+    if (p[0] == A_NONE) continue;
+    runCmd(pg, press, cmd, p, released);
+  }
+}
+
+bool pressUsed(uint8_t press) {
+  for (uint8_t cmd = 0; cmd < CMDS; cmd++) if (cmdType(press, cmd) != A_NONE) return true;
+  return false;
+}
+bool isMomentary(uint8_t b) {
+  for (uint8_t cmd = 0; cmd < CMDS; cmd++) if (cmdType(b * 2, cmd) == A_CC_MOMENTARY) return true;
+  return false;
+}
+bool hasLong(uint8_t b) { return !isMomentary(b) && pressUsed(b * 2 + 1); }
+
+// Pages: hold switches 1+2 for the next page, 3+4 for the previous one
+#define CHORD_WAIT_MS 60        // a switch that acts on press waits this long for its neighbour
+#define CHORD_HOLD_MS 400       // hold both this long to change the page
+bool chordsOn() { return cfg[P_PROFILE] == PROFILE_GENERIC && pages() > 1; }
+uint8_t partner(uint8_t b) { return b ^ 1; }
 
 // Generic button behaviour:
 //  - momentary: on press and on release
-//  - no long press action: acts at once on press
+//  - no long press action: acts at once on press (after CHORD_WAIT_MS with pages)
 //  - otherwise: short action on release, long action after the long press time
 void genericDown(uint8_t b) {
+  if (chordsOn() && partner(b) < switches()) {
+    Button &o = btn[partner(b)];
+    if (o.down && (o.pending || !o.longDone)) {       // both down before either acted: a page chord
+      o.pending = false; o.longDone = true; o.chord = true;
+      btn[b].longDone = true; btn[b].chord = true;
+      return;
+    }
+  }
   if (isMomentary(b) || !hasLong(b)) {
+    if (chordsOn() && partner(b) < switches()) { btn[b].pending = true; return; }
     btn[b].longDone = true;
     runAction(b * 2, false);
   }
 }
 
+// a pending switch: its neighbour didn't come, so it acts now
+void runPending(uint8_t b) {
+  btn[b].pending = false;
+  btn[b].longDone = true;
+  runAction(b * 2, false);
+}
+
 void genericUp(uint8_t b) {
+  if (btn[b].chord) { btn[b].chord = false; return; }
+  if (btn[b].pending) runPending(b);
   if (isMomentary(b)) runAction(b * 2, true);
   else if (hasLong(b) && !btn[b].longDone) {
     btn[b].longDone = true;
@@ -562,7 +702,24 @@ void genericUp(uint8_t b) {
 }
 
 void genericLong(uint8_t b) {
+  if (btn[b].chord) return;
   if (hasLong(b)) runAction(b * 2 + 1, false);
+}
+
+// Waiting presses and page chords; called from loop()
+void serviceChords() {
+  if (!chordsOn()) return;
+  unsigned long now = millis();
+  for (uint8_t b = 0; b < switches(); b++) {
+    Button &k = btn[b];
+    if (k.pending && now - k.downAt >= CHORD_WAIT_MS) runPending(b);
+    if (k.chord && !k.chordDone && b < partner(b) && btn[partner(b)].chord && k.down && btn[partner(b)].down &&
+        now - max(k.downAt, btn[partner(b)].downAt) >= CHORD_HOLD_MS) {
+      k.chordDone = btn[partner(b)].chordDone = true;
+      flashedThisPress = false;
+      if (b == 0) setPage(page + 1); else setPage(page + pages() - 1);
+    }
+  }
 }
 
 // Generic profile, between flashes. With "light while held": green while a switch
@@ -678,7 +835,7 @@ void hxLong(uint8_t b) {
 
 void hxDown(uint8_t b) {
   if (b >= 2) {                                   // buttons 3 and 4
-    if (MODE == TUNER && action(b * 2)[0] != A_HX_TUNER) {
+    if (MODE == TUNER && cmdType(b * 2, 0) != A_HX_TUNER) {
       btn[b].longDone = true;                     // any short press leaves the tuner
       hxToggleTuner();
       return;
@@ -731,7 +888,8 @@ void hxLeds() {
 #define MIDI_BAUD     31250
 #define LISTEN_MS     1500
 
-char line[2 * CFG_SIZE + 8];
+#define CHUNK 32                  // bytes per W line
+char line[2 * CHUNK + 16];
 uint8_t lineLen = 0;
 
 // Reads a line from USB; returns true when a whole line is in 'line'
@@ -769,7 +927,9 @@ void sayHello() {
 #endif
   Serial.print(CFG_SIZE);
   Serial.print(' ');
-  Serial.println(F_CPU / 1000000L);
+  Serial.print(F_CPU / 1000000L);
+  Serial.print(' ');
+  Serial.println(MAX_PAGES);
 }
 
 // Handles one setup command. Returns false when setup mode should end.
@@ -778,27 +938,47 @@ bool setupCommand(const char *l) {
   if (!strcmp(l, "R")) {
     Serial.print(F("C "));
     for (uint8_t i = 0; i < CFG_SIZE; i++) printHex(cfg[i]);
+    for (uint16_t a = CFG_SIZE; a < setupSize(cfg); a++) printHex(EEPROM.read(CFG_ADDR + a));
     Serial.println();
     return true;
   }
-  if (l[0] == 'W' && l[1] == ' ') {
-    uint8_t buf[CFG_SIZE];
+  if (l[0] == 'W' && l[1] == ' ') {           // W <addr> <hex>
     const char *h = l + 2;
-    if (strlen(h) != 2 * CFG_SIZE) { Serial.println(F("ERR size")); return true; }
-    for (uint8_t i = 0; i < CFG_SIZE; i++) {
-      int8_t a = hexDigit(h[2 * i]), b = hexDigit(h[2 * i + 1]);
-      if (a < 0 || b < 0) { Serial.println(F("ERR hex")); return true; }
-      buf[i] = (a << 4) | b;
+    uint16_t addr = 0;
+    for (uint8_t i = 0; i < 4; i++) {
+      int8_t d = hexDigit(h[i]);
+      if (d < 0) { Serial.println(F("ERR size")); return true; }
+      addr = (addr << 4) | d;
     }
-    if (!configValid(buf)) { Serial.println(F("ERR invalid")); return true; }
+    h += 4;
+    if (*h != ' ') { Serial.println(F("ERR size")); return true; }
+    h++;
+    uint8_t n = strlen(h) / 2;
+    if (strlen(h) % 2 || n == 0 || n > CHUNK || addr + n > CFG_SIZE + MAX_PAGES * PAGE_SIZE) {
+      Serial.println(F("ERR size")); return true;
+    }
+    for (uint8_t i = 0; i < n; i++)
+      if (hexDigit(h[2 * i]) < 0 || hexDigit(h[2 * i + 1]) < 0) { Serial.println(F("ERR hex")); return true; }
+    for (uint8_t i = 0; i < n; i++) EEPROM.update(CFG_ADDR + addr + i, (hexDigit(h[2 * i]) << 4) | hexDigit(h[2 * i + 1]));
+    Serial.println(F("OK"));
+    return true;
+  }
+  if (!strcmp(l, "S")) {                       // start using what was written
+    uint8_t buf[CFG_SIZE];
+    for (uint8_t i = 0; i < CFG_SIZE; i++) buf[i] = EEPROM.read(CFG_ADDR + i);
+    if (!configValid(buf)) {
+      defaultConfig();
+      Serial.println(F("ERR invalid"));
+      return true;
+    }
     memcpy(cfg, buf, CFG_SIZE);
-    saveConfig();
+    page = 0;
     ledsKnown = false;              // the LED type may have changed: set the pins again
     Serial.println(F("OK"));
     flashBlocking(LED_GRN, 2, 80);
     return true;
   }
-  if (!strcmp(l, "D")) { defaultConfig(); saveConfig(); ledsKnown = false; Serial.println(F("OK")); return true; }
+  if (!strcmp(l, "D")) { defaultConfig(); ledsKnown = false; Serial.println(F("OK")); return true; }
   if (l[0] == 'L' && l[1] == ' ') {
     flashBlocking(l[2] == '2' ? LED_RED : LED_GRN, 3, 120);
     Serial.println(F("OK"));
@@ -845,6 +1025,8 @@ void startFootSwitch() {
   Serial.end();
   Serial.begin(MIDI_BAUD);
   memset(toggled, 0, sizeof(toggled));
+  memset(program, 0, sizeof(program));
+  page = 0;
   initButtons();
   if (cfg[P_PROFILE] == PROFILE_HX) {
     onDown = hxDown; onUp = hxUp; onLong = hxLongPress;
@@ -874,6 +1056,7 @@ void setup() {
 void loop() {
   serviceClock();
   readButtons();
+  serviceChords();
   if (flashing()) updateFlash();
   else if (cfg[P_PROFILE] == PROFILE_HX) hxLeds();
   else idleLeds();
