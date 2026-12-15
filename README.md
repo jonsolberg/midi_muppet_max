@@ -194,11 +194,11 @@ by holding a switch at power-up. The firmware is built for 16 MHz (Nano, Pro Min
 3.3 V) boards.
 
 ## Hardware
-<p>
-<img src="images/pedal_top.jpg" alt="MIDI Muppet Max, top" width="280">
-</p><p>Midi Muppet Max Top view</p>
-<img src="images/pedal_front.jpg" alt="MIDI Muppet Max, MIDI and power sockets" width="280">
-   Midi Muppet Max, MIDI and power sockets
+<table><tr>
+<td align="center"><img src="images/pedal_top.jpg" alt="MIDI Muppet Max, top" width="280"><br>Top view</td>
+<td align="center"><img src="images/pedal_front.jpg" alt="MIDI Muppet Max, MIDI and power sockets" width="280"><br>MIDI and power sockets</td>
+</tr></table>
+
 Same build as the original MIDI Muppet HX, with two extra foot switches:
 
 | Arduino pin | Connected to |
