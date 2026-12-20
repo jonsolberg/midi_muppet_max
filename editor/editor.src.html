@@ -651,6 +651,12 @@ function pedalDefs() {
     <filter id="soft" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="1.6"/></filter>
     <radialGradient id="cap2" cx=".35" cy=".35" r=".75"><stop offset="0" stop-color="#fdfdfd"/><stop offset=".75" stop-color="#a9acb1"/><stop offset="1" stop-color="#8e9196"/></radialGradient>
     <radialGradient id="lens" cx=".4" cy=".35" r=".7"><stop offset="0" stop-color="#f4f4f2"/><stop offset="1" stop-color="#b9bbb8"/></radialGradient>
+    <linearGradient id="rubberTop" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#0c0c0d"/><stop offset=".35" stop-color="#2e2e31"/><stop offset="1" stop-color="#0c0c0d"/></linearGradient>
+    <linearGradient id="zincTop" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#868b92"/><stop offset=".35" stop-color="#f0f2f4"/><stop offset="1" stop-color="#7a7f86"/></linearGradient>
+    <linearGradient id="wall" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2b2b2e"/><stop offset=".7" stop-color="#18181a"/><stop offset="1" stop-color="#0c0c0d"/></linearGradient>
+    <radialGradient id="rubber" cx=".4" cy=".3" r=".8"><stop offset="0" stop-color="#2a2a2c"/><stop offset="1" stop-color="#121213"/></radialGradient>
+    <linearGradient id="flange" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#f4f5f6"/><stop offset=".45" stop-color="#a9adb3"/><stop offset=".7" stop-color="#e3e5e8"/><stop offset="1" stop-color="#7c8086"/></linearGradient>
+    <radialGradient id="zinc" cx=".35" cy=".3" r=".8"><stop offset="0" stop-color="#f2f4f6"/><stop offset=".6" stop-color="#b8bdc4"/><stop offset="1" stop-color="#7d838b"/></radialGradient>
     <linearGradient id="jack" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#6e7176"/><stop offset=".3" stop-color="#e9eaec"/><stop offset=".55" stop-color="#a3a6ab"/><stop offset="1" stop-color="#55585d"/></linearGradient>
     <linearGradient id="jackDark" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#1a1a1c"/><stop offset=".35" stop-color="#3b3b3f"/><stop offset="1" stop-color="#111113"/></linearGradient>
     <g id="fsw">
@@ -668,14 +674,15 @@ function renderPedal() {
   const c = state.cfg, two = c.twoSwitches;
   const E = two ? {x: 12, y: 118, w: 276, h: 160, r: 16} : {x: 14, y: 24, w: 272, h: 392, r: 18};
   let s = pedalDefs();
-  // sockets on the top edge, seen from above: the DC jack's nut and barrel, the MIDI socket's flange with two screws
-  const jy = E.y, dx = E.x + 75, mx = E.x + E.w - 83;
+  // the sockets on the top edge, seen from above: the DC jack's black flange, and the MIDI socket's wide
+  // chrome flange with a screw head at each end (it is mounted on the diagonal)
+  const dx = E.x + E.w * 0.33, mx = E.x + E.w * 0.66;
+  const screw = x => `<rect x="${x - 7}" y="${E.y - 8.5}" width="14" height="7" rx="3" fill="url(#zincTop)" stroke="rgba(0,0,0,.3)" stroke-width=".6"/><path d="M${x} ${E.y - 8}v5" stroke="#5d6168" stroke-width="1.4"/>`;
   s += `<g>
-    <rect x="${dx - 5}" y="${jy - 13}" width="10" height="13" fill="url(#jackDark)"/>
-    <path d="M${dx - 12} ${jy}L${dx - 10} ${jy - 6}H${dx + 10}L${dx + 12} ${jy}Z" fill="url(#jack)"/>
-    <rect x="${mx - 26}" y="${jy - 3.5}" width="52" height="4" rx="1" fill="url(#jack)"/>
-    <rect x="${mx - 11}" y="${jy - 7}" width="22" height="4" rx="1" fill="url(#jack)" opacity=".85"/>
-    ${[-19, 19].map(o => `<rect x="${mx + o - 3.5}" y="${jy - 6.5}" width="7" height="3.5" rx="1.5" fill="url(#jack)"/>`).join('')}
+    <rect x="${dx - 26}" y="${E.y - 5.5}" width="52" height="7" rx="3" fill="url(#rubberTop)"/>
+    <rect x="${dx - 24}" y="${E.y - 5}" width="48" height="1.2" rx=".6" fill="#fff" opacity=".12"/>
+    <rect x="${mx - 50}" y="${E.y - 4}" width="100" height="5.5" rx="2.5" fill="url(#jack)"/>
+    ${screw(mx - 37)}${screw(mx + 37)}
   </g>`;
   // the enclosure: shadow, powder-coat, grain, a light edge
   s += `<rect x="${E.x + 4}" y="${E.y + 10}" width="${E.w - 8}" height="${E.h}" rx="${E.r}" fill="#000" opacity=".38" filter="url(#drop)"/>
@@ -684,7 +691,7 @@ function renderPedal() {
     <rect x="${E.x}" y="${E.y}" width="${E.w}" height="${E.h}" rx="${E.r}" fill="url(#encHi)"/>
     <rect x="${E.x + .75}" y="${E.y + .75}" width="${E.w - 1.5}" height="${E.h - 1.5}" rx="${E.r - .75}" fill="none" stroke="rgba(255,255,255,.08)" stroke-width="1.5"/>`;
   // silkscreen
-  s += `<text class="silk" x="${dx}" y="${E.y + 18}">dc 9v</text><text class="silk" x="${mx - 6}" y="${E.y + 18}">midi out</text>
+  s += `<text class="silk" x="${dx}" y="${E.y + 17}">dc 9v</text><text class="silk" x="${mx - 6}" y="${E.y + 17}">midi out</text>
     <g class="din" transform="translate(${mx + 27} ${E.y + 15})"><circle r="5" fill="none"/><path d="M-1.3 -5.2v1.6h2.6v-1.6" fill="none"/>${[0, 1, 2, 3, 4].map(i => { const t = Math.PI * (i * 0.25); return `<circle cx="${(2.9 * Math.cos(t)).toFixed(2)}" cy="${(2.9 * Math.sin(t)).toFixed(2)}" r=".75"/>`; }).join('')}</g>`;
   const ledY = two ? 190 : 196;
   if (!two) s += `<text class="brand" x="150" y="${ledY + 40}">MIDI MUPPET</text><line class="rule" x1="108" y1="${ledY + 52}" x2="132" y2="${ledY + 52}"/><text class="silk" x="150" y="${ledY + 55}">max</text><line class="rule" x1="168" y1="${ledY + 52}" x2="192" y2="${ledY + 52}"/>`;
@@ -701,7 +708,7 @@ function renderPedal() {
       <circle class="ring" cx="${x}" cy="${y}" r="38"/>
       <use href="#fsw" x="${x}" y="${y}"/>
       <circle class="cap" cx="${x}" cy="${y}" r="17.5"/>
-      <text class="num" x="${x - 40}" y="${y - 30}">${b + 1}</text>
+      <text class="num" x="${x - 47}" y="${y + 4}">${b + 1}</text>
       <text class="lbl" x="${x}" y="${ly}">${esc(l1)}</text>
       <text class="lbl2" x="${x}" y="${ly + 15}">${esc(l2)}</text></g>`;
   }
